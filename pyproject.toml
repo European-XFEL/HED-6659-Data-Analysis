@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dynamic = ["version"]
 readme = "README.md"
 dependencies = [
-    "extra",
+    "euxfel-extra",
     "extra-data",
     "fabio",
     "h5py",
