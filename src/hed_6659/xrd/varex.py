@@ -1,3 +1,4 @@
+import csv
 import logging
 from dataclasses import dataclass
 from functools import cache
@@ -13,6 +14,7 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 from pyFAI.integrator.azimuthal import AzimuthalIntegrator
 
 from .projection import Projection as ImageProjection
+from .shock_fraction import estimate_shock_fraction, plot_shock_fraction
 from ..utils import ppu_trigger, dipole_ppu_open, dipole_trigger, fel_trigger, sample_name, save_tiff
 
 log = logging.getLogger('__name__')
@@ -140,8 +142,8 @@ class XRDProcessor:
         extent=[cake.radial[0], cake.radial[-1], cake.azimuthal[0], cake.azimuthal[-1]]
         im1 = ax[0].imshow(cake.intensity, extent=extent, vmin=0, vmax=np.max(integ.intensity))
         ax[0].axis('auto')
-        ax[0].set_ylim(cake.azimuthal[slice_a.start], cake.azimuthal[slice_a.stop])
-        ax[0].set_xlim(cake.radial[slice_q.start], cake.radial[slice_q.stop])
+        ax[0].set_ylim(cake.azimuthal[slice_a.start], cake.azimuthal[slice_a.stop - 1])
+        ax[0].set_xlim(cake.radial[slice_q.start], cake.radial[slice_q.stop - 1])
         ax[0].grid(color='w', linestyle='--', linewidth=0.5, alpha=0.5, which='major')
         ax[0].set_xticks(np.linspace(1, 10, 10))
         ax[0].set_ylabel(r'Azimuthal Angle, $\phi$ [degrees]')
@@ -198,22 +200,52 @@ class XRDProcessor:
 
     def process_train(self, train_id: int, kind: str):
         projected = self.project(train_id)
-        if projected is not None:
-            # projected can be None if either data loading or projection failed
-            integ = self.integrate1d(projected)
-            cake = self.integrate2d(projected)
-            fig = self.plot(train_id, kind, integ, cake)
+        if projected is None:
+            self.save(train_id, kind)
+            return None
 
-        self.save(train_id, kind, projected, integ, fig)
+        integ = self.integrate1d(projected)
+        cake = self.integrate2d(projected)
+        fig = self.plot(train_id, kind, integ, cake)
+        try:
+            self.save(train_id, kind, projected, integ, fig)
+        finally:
+            plt.close(fig)
+        return integ
 
     def process(self):
-        for train_id in fel_trigger(self.run):
-            # preshot
-            self.process_train(train_id, kind='preshot')
+        """Fit each dipole shot against the most recent preceding FEL-only preshot."""
+        shots = set(dipole_trigger(self.run))
+        preshot = None
+        estimates = []
+        for train_id in sorted(shots.union(fel_trigger(self.run))):
+            if train_id not in shots:
+                preshot_id = train_id
+                preshot = self.process_train(train_id, kind='preshot')
+                continue
 
-        for train_id in dipole_trigger(self.run):
-            # shot
-            self.process_train(train_id, kind='shot')
+            shot = self.process_train(train_id, kind='shot')
+            if shot is None or preshot is None:
+                log.info("No preshot/shot lineout pair for shot %s", train_id)
+                continue
+            if not np.array_equal(preshot.radial, shot.radial):
+                log.warning("Different q grids for preshot %s and shot %s", preshot_id, train_id)
+                continue
+            try:
+                fraction = estimate_shock_fraction(preshot.intensity, shot.intensity)
+            except ValueError as exc:
+                log.warning("Skipping fit for preshot %s and shot %s: %s", preshot_id, train_id, exc)
+                continue
+            estimates.append((preshot_id, train_id, fraction))
+            figure = plot_shock_fraction(
+                shot.radial, preshot.intensity, shot.intensity, fraction, preshot_id, train_id,
+            )
+            figure.savefig(self.output / f"shock_fraction_tid_{train_id}.png", dpi=160)
+
+        with (self.output / "shock_fraction.csv").open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("preshot_train_id", "shot_train_id", "shock_fraction"))
+            writer.writerows(estimates)
 
 
 class VAREX:
