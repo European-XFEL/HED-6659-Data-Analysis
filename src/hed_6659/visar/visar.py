@@ -747,7 +747,7 @@ class _StreakCamera(SaveFriend):
         if "APP_DIPOLE/MDL/DIPOLE_TIMING" in self.sel.control_sources:
             timing = self.sel["APP_DIPOLE/MDL/DIPOLE_TIMING"]
             extra_bunches = timing["addNbBunches"].ndarray().max()
-            dt = {"4.5 MHz": 2.215385e-07, "2.25 MHz": 4.430769e-07}[timing["accRepRate"].ndarray()[-1].decode()]
+            dt = {"4.5 MHz": 2.215385e-07, "2.25 MHz": 4.430769e-07}[timing["accRepRate"].ndarray()[-1]]
             fel_offset = extra_bunches * dt * 1e9
         else:
             fel_offset = 0
@@ -852,7 +852,7 @@ class _StreakCamera(SaveFriend):
             except ValueError:
                 delta = 'nan '
             box1 = TextArea(
-                f"$\delta t$ fel-breakout: {delta}ns",
+                fr"$\delta t$ fel-breakout: {delta}ns",
                 textprops=dict(color="k")
             )
             # box = HPacker(children=[box1], align="center", pad=0, sep=5)

@@ -9,7 +9,8 @@ import pyFAI
 from extra_data import by_id, open_run
 from hexrd.instrument import HEDMInstrument
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from pyFAI.azimuthalIntegrator import AzimuthalIntegrator
+#from pyFAI.azimuthalIntegrator import AzimuthalIntegrator
+from pyFAI.integrator.azimuthal import AzimuthalIntegrator
 
 from .projection import Projection as ImageProjection
 from ..utils import ppu_trigger, dipole_ppu_open, dipole_trigger, fel_trigger, sample_name, save_tiff

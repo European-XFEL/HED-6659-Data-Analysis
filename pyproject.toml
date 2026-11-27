@@ -17,7 +17,7 @@ dependencies = [
     "fabio",
     "h5py",
     "h5netcdf",
-    "hexrd @git+https://github.com/HEXRD/hexrd.git",
+    "hexrd @ git+https://github.com/HEXRD/hexrd.git@master",
     "matplotlib",
     "numpy",
     "opencv-contrib-python",

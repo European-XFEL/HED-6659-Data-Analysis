@@ -117,7 +117,7 @@ def executor(proposal, run, config, output):
 
         for visar in VISAR_DEVICES:
             futures.append(executor.submit(_process_visar, proposal, run, visar, config))
-        # futures.append(executor.submit(_process_varex, proposal, run, output, config))
+        futures.append(executor.submit(_process_varex, proposal, run, output, config))
 
         for future in futures:
             component, name, success = future.result()

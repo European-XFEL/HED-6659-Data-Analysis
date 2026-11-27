@@ -84,14 +84,13 @@ def sample_name(run, train_id=None):
             return (
                 run["COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"][by_id[[train_id]]]
                 .ndarray()[0]
-                .decode()
             )
         except IndexError:
             print('train id not found', train_id)
 
     samples = run["COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"].ndarray()
     samples = set(samples)
-    return sorted(s.decode() for s in samples)
+    return sorted(samples)
 
 
 def save_tiff(array, output):
