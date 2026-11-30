@@ -11,8 +11,6 @@ from metropc.context import View, ViewGroup, parameters
 from metropc.viewdef import Parameter
 from scipy.interpolate import griddata
 
-from shock import find_shocks
-
 
 parameters(
     calibration_file = "/gpfs/exfel/exp/HED/202405/p006746/usr/Shared/visar_calibration/visar_calibration_values_p6746.toml"
@@ -290,45 +288,6 @@ class StreakCamera(ViewGroup):
             dims=['Distance [um]', 'Time [ns]'],
             attrs={'vlines': {xray_delay: f'FEL delay ({round(xray_delay, 3)} ns)'}},
         )
-
-    # @View.Compute(name='{prefix}shocks')
-    # def shocks(
-    #     self,
-    #     data: 'view#{prefix}shotData',
-    #     sweep_time: '{prefix}sweepTime',
-    #     dipole_delay: 'view#dipoleDelay',
-    # ):
-    #     print(prefix, 'T')
-    #     if self._ref_cache is None:
-    #         return
-    #     if prefix != 'KEPLER1/':
-    #         return
-
-    #     slice_ = remove_border(data, ratio=1)
-
-    #     def _time_axis():
-    #         tx = self.ref._delay(range(data.shape[1]), sweep_time)
-    #         offset = self.ref.dipole(sweep_time) + dipole_delay
-    #         return (tx - offset)[slice_[1]]
-
-    #     data = cv2.resize(data[slice_], (1024, 1024))
-    #     ref = cv2.resize(self._ref_cache[slice_], (1024, 1024))
-
-    #     phaseroi = [170, 720,  300, 150]
-    #     refroi   = [170, 100,  300, 300]
-    #     W         =  20    #Width of backward-looking window (pixels)
-    #     F         =   2    #Width of forward-looking window  (pixels)
-    #     p_thresh  =   5e-4 #Threshold for shock detection algorithm (p-value)
-
-    #     ds        = 100    #Number of downsampled points (downsampling applied prior
-    #                     #to shock search)
-    #     ta = _time_axis()
-    #     ta = np.linspace(ta[0], ta[-1], 1024)
-
-    #     res = find_shocks(ref, refroi, data, phaseroi, ta, -1, W, F, p_thresh, ds)
-    #     print(res)
-    #     return res
-
 
 class VISARBase(StreakCamera):
     arm: Parameter = 'COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_2'

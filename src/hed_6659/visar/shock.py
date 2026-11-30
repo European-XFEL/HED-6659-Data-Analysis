@@ -1,329 +1,175 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
+"""Shock breakout detection for calibrated VISAR fringe images (P9316 SBO)."""
 
-from scipy.ndimage import median_filter
+import cv2
 import numpy as np
-import cmath
+from numpy.lib.stride_tricks import sliding_window_view
+from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.ndimage import median_filter
 from scipy.stats import chi2
 
-#For DEBUG
-import matplotlib.pyplot as plt
-
-
-def find_shocks(ref, refroi, shot, phaseroi, time, mult=-1, W=20, F=2, p_thresh=5e-4, ds=100, debug=False):
-
-    #---------------------------------------------------------------
-    #Find fringe carrier wavelength (used to define FFT filter)
-    #---------------------------------------------------------------
-    left      = refroi[0]
-    width     = refroi[1]
-    top       = refroi[2]
-    height    = refroi[3]
-
-    refroi_im = ref[top:(top+height), left:(left+width)]
-    if debug:
-        show_roi(ref, refroi, 'ref')
-
-    refroi_im_mean = np.mean(refroi_im, axis=1)
-
-    carrier_wave   = find_carrier(refroi_im_mean)
-
-    #---------------------------------------------------------------
-    #Analyse phase roi
-    #---------------------------------------------------------------
-    left      = phaseroi[0]
-    width     = phaseroi[1]
-    top       = phaseroi[2]
-    height    = phaseroi[3]
-
-    phaseroi_shot = shot[top:(top+height), left:(left+width)]
-
-    if debug:
-        show_roi(shot, phaseroi, 'phase')
-    
-    #Use FFT method to find space averaged phase and amplitude
-    phase_shot, amplitude_shot = analyze_roi(phaseroi_shot, carrier_wave)
-
-    #Subtract reference fringe phase
-    phaseroi_ref = ref[top:(top+height), left:(left+width)]
-    phase_ref, _ = analyze_roi(phaseroi_ref, carrier_wave)
-
-    phase = (phase_shot - phase_ref) * mult
-
-    #Downsample phase and amplitude signals priot to shock search
-    time_roi = time[left:(left+width)]
-    tmin     = time_roi[0]
-    tmax     = time_roi[-1]
-
-    time_ds  = np.linspace(tmin, tmax, num=ds)
-
-    phase_ds          = np.interp(time_ds, time_roi, phase)
-    amplitude_shot_ds = np.interp(time_ds, time_roi, amplitude_shot)
-
-    #Run statistical algorithm on phase
-    t_list, S_t_list, p_t_list = p_t(phase_ds, W, F, 'UP')
-
-    #Find shock locations from p_t crossings
-    phase_shocklist = find_crossings(t_list, p_t_list, p_thresh)
-
-    #Run statistical algorithm on amplitude
-    t_list, S_t_list, p_t_list = p_t(amplitude_shot_ds, W, F, 'UP_OR_DOWN')
-
-    #Find shock locations from p_t crossings
-    amplitude_shocklist = find_crossings(t_list, p_t_list, p_thresh)
-
-    shocklist = np.append(phase_shocklist, amplitude_shocklist)
-    
-    if len(shocklist) == 0:
-        print('No shocks found')
-        return
-
-    #Clean up list
-    tolerance    = 2*F
-    shocklist, _ = clean_list(shocklist, tolerance)
-
-    #Return shocktime(s)
-    shocktimes = time_ds[shocklist]
-
-    return shocktimes
-
-#***********************************************************************************************
-def find_carrier(lineout):
-
-    n_points = len(lineout)
-    
-    #---------------------------------------------------------------
-    #Find approximate carrier wavelength from FFT spectrum
-    #---------------------------------------------------------------
-    lineout_fft     = np.fft.fft(lineout)
-    freq            = np.fft.fftfreq(lineout.shape[-1])
-    flipped         = np.abs(lineout_fft[:n_points//2:-1])
-    carrier_loc     = np.argmax(flipped) + 1
-    carrier_wave_fft = round(1./freq[carrier_loc])
-
-    return carrier_wave_fft
-
-#***********************************************************************************************
-def analyze_roi(phaseroi, carrier_lamda):
-
-    #---------------------------------------------------------------
-    #Apply median filter
-    #---------------------------------------------------------------
-    phaseroi = median_filter(phaseroi, size=5)
-
-    #-------------------------------------------------
-    #Clip ROI height to have integer number of fringes
-    #-------------------------------------------------
-    nfringes = int(phaseroi.shape[0] / carrier_lamda)
-
-    #---------------------------------------------------------------
-    #Define truncated ROI
-    #---------------------------------------------------------------
-    n_rows   = round(nfringes*carrier_lamda)
-    roitrunc = phaseroi[0:n_rows,:]
-
-    n_cols   = phaseroi.shape[1]
-
-    if n_rows == 0: #Failed to find carrier wavelength
-
-        print('Failed to find fringe carrier wavelength. Check fringe contrast and/or reference ROI')
-        return
-
-    #---------------------------------------------------------------
-    #Find carrier location in FFT array
-    #---------------------------------------------------------------
-    carrier_loc = round(n_rows/carrier_lamda)
-
-    #---------------------------------------------------------------
-    #Define FFT filter
-    #---------------------------------------------------------------
-    f_min = carrier_loc - 1
-    f_max = carrier_loc + 1
-        
-    fft_filter = [(f>=f_min and f<=f_max) for f in np.arange(n_rows)]
-
-    #---------------------------------------------------------------
-    #Retrieve amplitude and phase
-    #--------------------------------------------------------------    
-    roi_filtered = []    
-    
-    for index in np.arange(n_cols):
-        col          = roitrunc[:, index]        
-        col_fft      = np.fft.fft(col)    
-        col_fft_filt = col_fft * fft_filter
-        col_ifft     = np.fft.ifft(col_fft_filt)
-    
-        roi_filtered.append(col_ifft)
-    
-    #Transpose image to right way round
-    roi_filtered = np.transpose(roi_filtered) #Complex numbers
-
-    #Record amplitude
-    amplitude = np.mean(np.abs(roi_filtered), axis=0)
-
-    phase = []
-
-    for row in roi_filtered:
-    
-        shifted_row = np.roll(row, -1)
-        phi_row     = np.zeros(n_cols)
-    
-        for n in np.arange(n_cols):
-            ratio       = shifted_row[n] / row[n]
-            dphi        = cmath.phase(ratio)
-            phi_row[n]  = dphi
-    
-        phi_row    = np.roll(phi_row, 1)
-        phi_row[0] = 0.0
-
-        phi_cumsum = np.cumsum(phi_row)
-                
-        phase.append(phi_cumsum)
-    
-    #Unwrap phase image in time direction
-    phase = np.unwrap(phase, axis=1)
-            
-    #Unwrap phase image in the spatial direction
-    #phase = np.unwrap(phase, axis=0)
-                        
-    #Average in spatial direction    
-    phase = np.mean(phase, axis=0)
-
-    return phase, amplitude
-
-#***********************************************************************************************
-#Jonty's statistical algorithm
-#***********************************************************************************************
-def p_t(sig_t, W, F, change_dir):
-
-    siglength = len(sig_t)
-    
-    delta_t = np.diff(sig_t) #first element is delta_1...
-    
-    #Stats tracked
-    S_t_list = []
-    t_list   = np.arange(W, siglength-F)
-    p_t_list = []
-    
-    for t in np.arange(W, siglength-F):
-        
-        #**********************************************************
-        #S_t
-        #**********************************************************
-        #Null hypothesis
-        past    = delta_t[t-W:t]
-        future  = delta_t[t:t+F]
-
-        delta_0 = np.append(past, future)        
-        muhat_0 = np.mean(delta_0)
-        RSS_0   = np.sum(np.square(delta_0 - muhat_0))
-        s2hat_0 = RSS_0 / (W+F)
-            
-        #G stat
-        muhat_W = np.mean(past)
-        RSS_W   = np.sum(np.square(past - muhat_W))
-            
-        muhat_F = np.mean(future)
-        RSS_F   = np.sum(np.square(future - muhat_F))
-            
-        s2hat   = (RSS_W + RSS_F) / (W+F)
-        
-        #Adapt if only looking for positive changes    
-        if muhat_F <= muhat_W and change_dir == 'UP':
-            
-            s2hat = s2hat_0
-            
-        S_t = (W+F) * (np.log(s2hat_0)-np.log(s2hat))
-                
-        #Record S_t
-        S_t_list.append(S_t)
-        
-        #**********************************************************
-        #p_t
-        #**********************************************************
-        p_t = 1. - chi2.cdf(x=S_t, df=1)
-        
-        #Record p_t
-        p_t_list.append(p_t)
-        
-    return t_list, S_t_list, p_t_list
-
-
-#***********************************************************************************************
-#Find negative going zero crossings in p_t
-#***********************************************************************************************
-def find_crossings(t_list, p_t, p_thresh):
-
-    threshcrossed = np.where(np.array(p_t) < p_thresh, 1, 0)
-    crossings     = np.where(np.diff(threshcrossed, prepend=0)==1)
-    t_shock_list  = t_list[crossings[0]]
-
-    return t_shock_list
-
-#***********************************************************************************************
-#Clean up list of shock locations (discovered by shock detection algorithm)
-#***********************************************************************************************
-def clean_list(shocklist, tolerance):
-
-    shocklist_sorted = np.sort(shocklist)
-
-    diff = (np.abs(np.diff(shocklist_sorted)) > tolerance).astype(int)
-
-    index = np.where(diff==1)[0]
-
-    start = 0
-
-    cleaned_list = []
-    weights_list = []
-
-    for group in index:
-
-        end = group + 1
-
-        current_group = shocklist_sorted[start:end]
-
-        cleaned_list.append(round(np.mean(current_group)))
-
-        #Weight: how many time shocks found
-        current_weight = len(current_group)
-        weights_list.append(current_weight)
-
-        start = end
-
-    #Last group
-    last_group = shocklist_sorted[start:]
-
-    cleaned_list.append(round(np.mean(last_group)))
-
-    last_weight = len(last_group)
-    weights_list.append(last_weight)
-
-    return cleaned_list, weights_list
-
-#***********************************************************************************************
-#Used for visualizing ROI only. Can be omitted
-#***********************************************************************************************
-def show_roi(image, roi, name):
-
-    left      = roi[0]
-    width     = roi[1]
-    top       = roi[2]
-    height    = roi[3]
-
-    fig = plt.figure(figsize = (6,6))
-        
-    plt.imshow(image)
-    plt.plot((left, left + width),(top, top), color='red')              #top
-    plt.plot((left, left+ width),(top+height, top+height), color='red') #bottom
-    plt.plot((left, left),(top, top+height), color='red')               #left
-    plt.plot((left+ width, left+width),(top, top+height), color='red')  #right
-        
-    plt.title(name)
-    plt.xlabel('Time (pix)')
-    plt.ylabel('Position (pix)')
-        
-    plt.show()
-        
-    # plt.savefig(name + '_roi')
-        
-    plt.clf()
+SAMPLE_SPACING_NS = 0.16
+FUTURE_POINTS = 1
+CLUSTER_TOLERANCE_NS = 1.2 * FUTURE_POINTS * SAMPLE_SPACING_NS
+
+
+def _fringe_roi(reference):
+    """Locate the central 98% of the Otsu-thresholded reference fringes."""
+    x, y, width, height = cv2.boundingRect((reference != 0).astype(np.uint8))
+    if width == 0 or height == 0:
+        return None
+
+    crop = reference[y : y + height, x : x + width]
+    if crop.dtype not in (np.uint8, np.uint16):
+        # OpenCV's Otsu threshold requires an unsigned 8- or 16-bit image.
+        crop = cv2.normalize(
+            crop.astype(float), None, 0, 65535, cv2.NORM_MINMAX, dtype=cv2.CV_16U
+        )
+    _, mask = cv2.threshold(crop, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if not mask.any():
+        return None
+
+    def central_slice(axis, offset):
+        profile = mask.mean(axis=axis)
+        cumulative = np.cumsum(profile) / profile.sum()
+        start, stop = np.searchsorted(cumulative, [0.01, 0.99], side="right")
+        return slice(offset + start, offset + stop)
+
+    return central_slice(1, y), central_slice(0, x)
+
+
+def _carrier_wavelength(reference_roi):
+    # Estimate the fringe period from the first 20 time columns.
+    profile = reference_roi[:, :20].mean(axis=1)
+    if profile.min() == profile.max():
+        return None
+    size = len(profile)
+    spectrum = np.abs(np.fft.fft(profile)[: size // 2 : -1])
+    if not spectrum.size or not spectrum.any():
+        return None
+    carrier_bin = np.argmax(spectrum) + 1
+    return round(1 / np.fft.fftfreq(size)[carrier_bin])
+
+
+def _phase_amplitude(image, wavelength):
+    n_fringes = image.shape[0] // wavelength
+    image = median_filter(image[: n_fringes * wavelength], size=5)
+    # Retain the positive-frequency carrier and its two neighboring bins.
+    keep = np.abs(np.arange(image.shape[0]) - n_fringes) <= 1
+    filtered = np.fft.ifft(np.fft.fft(image, axis=0) * keep[:, None], axis=0)
+    increments = np.zeros(image.shape)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        increments[:, 1:] = np.angle(filtered[:, 1:] / filtered[:, :-1])
+    phase = np.unwrap(np.cumsum(increments, axis=1), axis=1)
+    return phase, np.abs(filtered)
+
+
+def _crossings(signal, W, F, p_thresh, increasing):
+    """Find the first sample of each excursion below the p-value threshold."""
+    windows = sliding_window_view(np.diff(signal), W + F)
+    past, future = windows[:, :W], windows[:, W:]
+    past_mean = past.mean(axis=1, keepdims=True)
+    future_mean = future.mean(axis=1, keepdims=True)
+    pooled_rss = ((windows - windows.mean(axis=1, keepdims=True)) ** 2).sum(axis=1)
+    split_rss = ((past - past_mean) ** 2).sum(axis=1) + (
+        (future - future_mean) ** 2
+    ).sum(axis=1)
+    # Both variance estimates use the same divisor, W + F.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        statistic = (W + F) * (
+            np.log(pooled_rss / (W + F)) - np.log(split_rss / (W + F))
+        )
+    change = (future_mean - past_mean).ravel()
+    expected_sign = change > 0 if increasing else change < 0
+    below = expected_sign & ((1 - chi2.cdf(statistic, df=1)) < p_thresh)
+    return W + np.flatnonzero(below & ~np.r_[False, below[:-1]])
+
+
+def _earliest_region(signal, time, sampled_time, W, F, p_thresh, regs, increasing):
+    """Keep all crossings from the region with the earliest first crossing."""
+    earliest = np.empty(0)
+    region_height = round(signal.shape[0] / regs)
+    for index in range(regs):
+        rows = signal[index * region_height : (index + 1) * region_height]
+        if rows.size == 0:
+            continue
+        trace = np.interp(sampled_time, time, rows.mean(axis=0))
+        crossing_times = sampled_time[_crossings(trace, W, F, p_thresh, increasing)]
+        if crossing_times.size and (
+            not earliest.size or crossing_times[0] < earliest[0]
+        ):
+            earliest = crossing_times
+    return earliest
+
+
+def shock_candidates(
+    reference,
+    shot,
+    time,
+    *,
+    W=19,
+    F=FUTURE_POINTS,
+    p_thresh=1e-5,
+    ds=SAMPLE_SPACING_NS,
+    regs=5,
+):
+    """Return unclustered phase and amplitude crossing times (ns) for one camera.
+
+    Rows are spatial positions and columns correspond to the calibrated time
+    axis. W and F are counts of past and future samples at spacing ds (ns).
+    The earliest region is selected independently for each of the two signals.
+    """
+    reference, shot, time = np.asarray(reference), np.asarray(shot), np.asarray(time)
+    if W < 1 or F < 1 or regs < 1 or ds <= 0:
+        raise ValueError(
+            "Window sizes, region count and sample spacing must be positive"
+        )
+    if (
+        reference.ndim != 2
+        or reference.shape != shot.shape
+        or not reference.size
+        or time.shape != (reference.shape[1],)
+        or not np.isfinite(time).all()
+        or np.any(np.diff(time) <= 0)
+        or not np.isfinite(reference).all()
+        or not np.isfinite(shot).all()
+    ):
+        return np.empty(0)
+
+    roi = _fringe_roi(reference)
+    if roi is None:
+        return np.empty(0)
+    time = time[roi[1]]
+    if len(time) < 2 or roi[0].stop - roi[0].start < 3:
+        return np.empty(0)
+    count = int((time[1] - time[0]) / ds * len(time))
+    if count <= W + F:
+        return np.empty(0)
+    sampled_time = np.linspace(time[0], time[-1], count)
+
+    wavelength = _carrier_wavelength(reference[roi])
+    if wavelength is None:
+        return np.empty(0)
+    reference_phase, _ = _phase_amplitude(reference[roi], wavelength)
+    shot_phase, amplitude = _phase_amplitude(shot[roi], wavelength)
+    phase = np.abs(shot_phase - reference_phase)
+    phase_times = _earliest_region(
+        phase, time, sampled_time, W, F, p_thresh, regs, True
+    )
+    amp_times = _earliest_region(
+        amplitude, time, sampled_time, W, F, p_thresh, regs, False
+    )
+    return np.concatenate((phase_times, amp_times))
+
+
+def group_shocks(candidates, tol=CLUSTER_TOLERANCE_NS):
+    """Return sorted mean times (ns) of complete-linkage clusters of size ≥ 2."""
+    times = np.asarray(candidates, dtype=float)
+    if times.size < 2:
+        return np.empty(0)
+    tree = linkage(times[:, None], method="complete")
+    labels = fcluster(tree, t=tol, criterion="distance")
+    counts = np.bincount(labels)
+    confirmed = counts > 1
+    totals = np.bincount(labels, weights=times)
+    return np.sort(totals[confirmed] / counts[confirmed])

@@ -6,7 +6,7 @@ used for the VISAR device at the HED instrument at European XFEL.
 
 import json
 import logging
-from bisect import insort, bisect_left
+from bisect import bisect_left
 from functools import cache, cached_property, wraps
 from inspect import getmembers, ismethod
 from math import ceil
@@ -14,6 +14,7 @@ from pathlib import Path
 from time import perf_counter
 
 import cv2
+import h5py
 import numpy as np
 import toml
 import xarray as xr
@@ -24,7 +25,7 @@ from scipy.interpolate import griddata
 from scipy.ndimage import zoom
 from scipy.stats import median_abs_deviation
 
-from .shock import find_shocks, show_roi
+from .shock import group_shocks, shock_candidates
 from ..utils import ppu_trigger, dipole_trigger, dipole_ppu_open, save_tiff, sample_name
 
 __all__ = ["VISAR"]
@@ -151,29 +152,16 @@ def largest_group(arr):
     return arr[start : start + length]
 
 
-def find_closest(shot_ids, frames, offset=0):
-    """
-    For each number in `shot_ids`, find the matching number in `frames`.
-    If a matching number is missing, find the closest larger number.
-
-    Parameters:
-      ids: List[int], sorted list of integers
-      frames: pd.Series, sorted series of integers
-
-    Returns:
-      List[int]: A list of numbers from `frames` corresponding to `shot_ids`
-    """
-    results = []
-
-    for num in shot_ids:
-        # Find the position to insert num in the sorted frames list
-        pos = bisect_left(frames, num) + offset
-        if pos < len(frames):  # If within bounds
-            results.append(frames[pos])  # Add the found number or the closest larger number
-        else:
-            raise ValueError(f"No larger value found for {num} in frames")
-
-    return results
+def _match_shot_frames(triggers, frames, offset):
+    """Match ordered trigger IDs to camera frames acquired before the next shot."""
+    matches = {}
+    for i, trigger in enumerate(triggers):
+        index = bisect_left(frames, trigger) + offset
+        if index < len(frames) and (
+            i + 1 == len(triggers) or frames[index] < triggers[i + 1]
+        ):
+            matches[trigger] = frames[index]
+    return matches
 
 
 def _cache(name, py_type=False):
@@ -534,8 +522,9 @@ class CalibrationData:
 
 
 class _StreakCamera(SaveFriend):
-    def __init__(self, run, name, config_file=None):
-        self.run = run
+    def __init__(self, cameras, name):
+        self._cameras = cameras
+        self.run = run = cameras.run
         self.name = name
         self.visar = VISAR_DEVICES[name]
 
@@ -549,7 +538,7 @@ class _StreakCamera(SaveFriend):
         self.ctrl = sel[self.visar["ctrl"]]
 
         self.dipole = DIPOLE(self, sel)
-        self.cal = CalibrationData(self, config_file)
+        self.cal = CalibrationData(self, cameras.config_file)
 
         self.dataset = xr.Dataset(
             coords=self.coords,
@@ -665,64 +654,43 @@ class _StreakCamera(SaveFriend):
         return by_id[self.coords.trainId.values]
 
     @cached_property
-    def coords(self):
-        """Get train IDs of data with open PPU.
-
-        The first trainID will be the first found train without signal
-        (reference signal) followed by all trains with detector data and PPU
-        opened.
-        """
-        # train ID with data in the run
-        tids = (
-            self.run[self.visar["detector"]].drop_empty_trains().train_id_coordinates()
-        )
-
-        # first we try to get the train IDs from the master trigger device
-        shot_ids = dipole_trigger(self.run)
-        if len(shot_ids) > 0:
-            # most streak cameras have a delay between the trigger and the frame
-            # so we look for the trainId of the the available frame if it does
-            # not falls on the shot_id 
-            try:
-                if self.name == 'VISAR_1w' and self.run_number > 346:
-                    offset = 1
-                else:
-                    offset = 0
-                shot_ids = find_closest(shot_ids, tids.tolist(), offset=offset)
-            except ValueError:
-                # no frame found in this run
-                shot_ids = []
-            ref_ids = np.setdiff1d(tids, ppu_trigger(self.run) + dipole_trigger(self.run))
+    def _frame_selection(self):
+        detector = self.run[self.visar["detector"]]
+        frames = detector.drop_empty_trains().train_id_coordinates().tolist()
+        triggers = dipole_trigger(self.run).tolist()
+        if triggers:
+            offset = int(self.name == "VISAR_1w" and self.run_number > 346)
+            shots = _match_shot_frames(triggers, frames, offset)
+        elif self.proposal_number == 6659:
+            return {}, None
         else:
-            if self.proposal_number == 6659:
-                # only rely on trigger
-                shot_ids = []
-                ref_ids = np.array([])
-            else:
-                # else we try to get the train IDs from correlation between detector
-                # frames and dipole open shutter
-                ppu_open = dipole_ppu_open(self.run)
+            # With only the shutter state, the frame train ID identifies the shot.
+            open_trains = set(dipole_ppu_open(self.run).values.tolist())
+            shots = {frame: frame for frame in frames if frame in open_trains}
 
-                # train ID with data and ppu open
-                shot_ids = np.intersect1d(ppu_open, tids).tolist()
+        exposed = set(ppu_trigger(self.run)) | set(triggers) | set(shots.values())
+        reference = next((frame for frame in frames if frame not in exposed), None)
+        return shots, reference
 
-                # train IDs with data and ppu closed
-                ref_ids = np.setdiff1d(tids, ppu_open.data.tolist() + ppu_trigger(self.run))
+    @property
+    def shot_frames(self):
+        """Map each DiPOLE trigger (or shutter-selected train) to its camera frame."""
+        return self._frame_selection[0]
 
-        train_ids = shot_ids
-        types = ["shot"] * len(train_ids)
-
-        if ref_ids.size > 0:
-            insort(train_ids, ref_ids[0])
-            types.insert(train_ids.index(ref_ids[0]), "reference")
-
-        coords = xr.Dataset(
+    @cached_property
+    def coords(self):
+        """Select shot frames and the first available unexposed reference."""
+        shots, reference = self._frame_selection
+        frame_types = dict.fromkeys(shots.values(), "shot")
+        if reference is not None:
+            frame_types[reference] = "reference"
+        train_ids = sorted(frame_types)
+        return xr.Dataset(
             coords={
                 "trainId": np.array(train_ids, dtype=np.uint64),
-                "type": ("trainId", types),
+                "type": ("trainId", [frame_types[frame] for frame in train_ids]),
             }
         )
-        return coords
 
     @_cache(name="image")
     def image(self):
@@ -796,8 +764,9 @@ class _StreakCamera(SaveFriend):
         )
 
         ys, xs = np.where(data > 0)
-        ax.set_xlim(xmin=time_axis[xs.min()], xmax=time_axis[xs.max()])
-        ax.set_ylim(ymin=-space_axis[ys.max()], ymax=-space_axis[ys.min()])
+        if ys.size:
+            ax.set_xlim(xmin=time_axis[xs.min()], xmax=time_axis[xs.max()])
+            ax.set_ylim(ymin=-space_axis[ys.max()], ymax=-space_axis[ys.min()])
         ax.set_aspect("auto")
 
         # Vertical line indicating the FEL laser
@@ -813,10 +782,7 @@ class _StreakCamera(SaveFriend):
         )
 
         # Vertical line indicating the shock breakout
-        try:
-            shocks = self.shocks().sel(trainId=train_id)
-        except AttributeError:
-            shocks = np.array([])
+        shocks = ds["Shocks"].dropna("Shock time").values if "Shocks" in ds else np.empty(0)
 
         if shocks.size > 0:
             ax.vlines(
@@ -835,7 +801,7 @@ class _StreakCamera(SaveFriend):
 
         ticks = [f'FEL: {round(fel_delay, 3)}ns']
         if shocks.size > 0:
-            value = round(float(shocks[0].data), 3)
+            value = round(float(shocks[0]), 3)
             ticks += [f'Breakout: {value}ns\n']
             ticks += [f"Shock {i}\n" for i, _ in enumerate(shocks[1:], start=2)]
         ax2.set_xticks([fel_delay, *shocks])
@@ -847,10 +813,7 @@ class _StreakCamera(SaveFriend):
         # add delta t fel-breakout information if shock is found
         if shocks.size > 0:
             from matplotlib.offsetbox import AnchoredOffsetbox, TextArea
-            try:
-                delta = round(shocks.data[0] - fel_delay, 2)
-            except ValueError:
-                delta = 'nan '
+            delta = round(shocks[0] - fel_delay, 2)
             box1 = TextArea(
                 fr"$\delta t$ fel-breakout: {delta}ns",
                 textprops=dict(color="k")
@@ -868,7 +831,7 @@ class _StreakCamera(SaveFriend):
 
         from matplotlib.ticker import MultipleLocator
 
-        if ys.min() < -400 or ys.max() > 400:
+        if ys.size and (ys.min() < -400 or ys.max() > 400):
             major, minor = 400, 100
         else:
             major, minor = 200, 50
@@ -906,9 +869,31 @@ class _StreakCamera(SaveFriend):
         fname = filename.format(proposal=self.proposal_number, run=self.run_number)
         fpath = Path(output) / fname
 
-        super().to_h5(fpath, self.name)
-        self.cal.to_h5(fpath, f"{self.name}/calibration")
-        # self.dipole.to_h5(fpath, f"{self.name}/DiPOLE")
+        self.compute()
+        with h5py.File(fpath, "a") as store:
+            previous = store.get(self.name)
+            # NetCDF dimensions have a fixed size. Rebuild the camera group if
+            # new frame selection or breakout detection changes its dimensions.
+            replace = previous is not None and (
+                any(
+                    key in previous and previous[key].shape != var.shape
+                    for key, var in self.dataset.variables.items()
+                )
+                or ("Shocks" in previous and "roi_ref" in previous["Shocks"].attrs)
+            )
+            group = f"_new_{self.name}" if replace else self.name
+            try:
+                self.dataset.to_netcdf(fpath, mode="a", group=group, engine="h5netcdf")
+                self.cal.to_h5(fpath, f"{group}/calibration")
+                if replace:
+                    updated = store[group]
+                    for key in previous.keys() - updated.keys():
+                        updated[key] = previous[key]
+                    del store[self.name]
+                    store.move(group, self.name)
+            finally:
+                if replace and group in store:
+                    del store[group]
 
         fpath.chmod(0o777)
 
@@ -992,8 +977,8 @@ class _StreakCamera(SaveFriend):
             _save(dewarped, output / f"{self.name}_DEWARPED_{_tid}_{_type}.tiff")
             # save plot
             self.plot(_tid, file_path=output / f"{self.name}_{_tid}_{_type}.png")
-            # save hdf5
-            self.to_h5(output)
+
+        self.to_h5(output)
 
 
 class _VISAR(_StreakCamera):
@@ -1017,74 +1002,46 @@ class _VISAR(_StreakCamera):
     def temporal_delay(self):
         return self._data(self.arm["temporalDelay"])
 
+    def _shock_candidates(self):
+        """Yield each physical shot's unclustered phase and amplitude crossings."""
+        shots, reference_frame = self._frame_selection
+        if not shots or reference_frame is None:
+            return
+
+        images = self.image()
+        time_axes = self._time_axis()
+        reference = images.sel(trainId=reference_frame).values
+        kepler = self.name.startswith("KEPLER")
+        if kepler:
+            reference = cv2.resize(reference, (1024, 1024))
+
+        for trigger, frame in shots.items():
+            shot = images.sel(trainId=frame).values
+            time = time_axes.sel(trainId=frame).values
+            if kepler:
+                shot = cv2.resize(shot, (1024, 1024))
+                time = np.linspace(time[0], time[-1], 1024)
+            yield trigger, shock_candidates(reference, shot, time)
+
     @_cache(name="Shocks")
     def shocks(self):
-        # TODO handle all parameters
-        # TODO parallelize?
-        # TODO it seems to be more accurate when working on cropped image, need to test
-        # train_ids = self.coords.where(self.coords.type == "shot", drop=True).trainId.values.tolist()
-        train_ids = self.train_ids.value
-
-        if isinstance(train_ids, int):
-            train_ids = [train_ids]
-
-        shocks = [self._shocks(tid) for tid in train_ids]
-        if len(shocks) == 0:
-            return xr.DataArray(
-                np.full((len(train_ids), 0), np.nan),
-                dims=['trainId', 'Shock time'],
-                coords={'trainId': train_ids}
-            )
-
-        # Determine the maximum length
-        max_length = max(len(s) for s in shocks)
-        shocks = [s + [np.nan] * (max_length - len(s)) for s in shocks]
+        """Return the confirmed shock times for each camera frame, in ns."""
+        times = self._cameras.shock_times if self.shot_frames else {}
+        by_frame = {
+            frame: times[trigger]
+            for trigger, frame in self.shot_frames.items()
+            if trigger in times
+        }
+        width = max((len(row) for row in by_frame.values()), default=0)
+        frames = self.coords.trainId
+        data = np.full((frames.size, width), np.nan)
+        for index, frame in enumerate(frames.values):
+            row = by_frame.get(frame, ())
+            data[index, :len(row)] = row
         return xr.DataArray(
-            shocks,
-            dims=['trainId', 'Shock time'],
-            coords={'trainId': train_ids},
-            attrs={
-                'units': 'ns',
-                'roi_ref': self.cal['shock']['roi_ref'],
-                'roi_phase': self.cal['shock']['roi_phase'],
-            }
+            data, dims=["trainId", "Shock time"], coords={"trainId": frames},
+            attrs={"units": "ns"},
         )
-
-    def _shocks(self, train_id, debug=False):
-        ref = self.image().where(self.image().type == 'reference', drop=True)
-        data = self.image().sel(trainId=train_id)
-        time = self._time_axis().sel(trainId=train_id)
-
-        if ref.size ==0 or data.size == 0:
-            return []
-
-        ref = ref.data.squeeze()
-        data = data.data.squeeze()
-        time = time.data.squeeze()
-
-        ref = cv2.resize(ref, (1024, 1024))[::-1]
-        data = cv2.resize(data, (1024, 1024))[::-1]
-        time = np.linspace(time[0], time[-1], 1024)
-
-        # # Debug
-        # if debug:
-        #     show_roi(ref, roi_ref, 'ref')
-        #     show_roi(data, roi_phase, 'phase')
-
-        conf = self.cal['shock']
-        try:
-            shocks = find_shocks(
-                ref, conf['roi_ref'],
-                data, conf['roi_phase'],
-                time,
-                debug=debug
-            )
-            if shocks is None:
-                return []
-            return shocks.tolist()
-        except Exception as ex:
-            print(ex)
-            return []
 
 
 class _KEPLER(_VISAR):
@@ -1106,7 +1063,10 @@ class _KEPLER(_VISAR):
     def image(self):
         data = self.detector.ndarray()
         data = np.rot90(data, 1, axes=(1, 2))
-        data = np.array([np.fliplr(remap(frame, *self.cal.map())) for frame in data])
+        maps = self.cal.map()
+        if maps is None:
+            raise ValueError(f"No dewarping map for {self.name} at {self.sweep_time()} ns")
+        data = np.array([np.fliplr(remap(frame, *maps)) for frame in data])
         return xr.DataArray(data, dims=["trainId", "dim_0", "dim_1"])
 
 
@@ -1114,8 +1074,54 @@ class _VISAR_1w(_VISAR):
     pass
 
 
+class _VISARRun:
+    """Share corrected camera images and the per-shot breakout analysis within a run."""
+
+    def __init__(self, run, config_file):
+        self.run = run
+        self.config_file = config_file
+        self.cameras = {}
+
+    def camera(self, name):
+        if name not in VISAR_DEVICES:
+            raise ValueError(f'name must be one of {", ".join(VISAR_DEVICES)}')
+        if name not in self.cameras:
+            cls = {"SOP": _StreakCamera, "VISAR_1w": _VISAR_1w}.get(name, _KEPLER)
+            self.cameras[name] = cls(self, name)
+        return self.cameras[name]
+
+    @cached_property
+    def shock_times(self):
+        """Pool camera evidence for each laser trigger before clustering."""
+        candidates = {}
+        for name, device in VISAR_DEVICES.items():
+            if name == "SOP" or device["detector"][0] not in self.run.instrument_sources:
+                continue
+            try:
+                for trigger, times in self.camera(name)._shock_candidates():
+                    candidates.setdefault(trigger, []).extend(times)
+            except (KeyError, ValueError, FileNotFoundError):
+                log.warning("Cannot analyze %s for shock breakout", name, exc_info=True)
+        return {trigger: group_shocks(times) for trigger, times in candidates.items()}
+
+
+def save_visar_run(proposal, run_number, config_file, output):
+    """Write the streak camera products with a shared breakout result for each shot."""
+    cameras = _VISARRun(open_run(proposal, run_number), config_file)
+    for name in VISAR_DEVICES:
+        try:
+            cameras.camera(name).save(output)
+        except Exception:
+            log.warning("%s processing failed", name, exc_info=True)
+        else:
+            log.info("%s processed successfully", name)
+
+
 def VISAR(run, name="KEPLER1", config_file=None):
     """Create a VISAR object based on the specified device name.
+
+    For VISAR cameras, shocks() combines phase and amplitude crossings from
+    all available cameras for the same laser shot. Its first time is breakout.
 
     Parameters:
         run (DataCollection): The run data collection object containing the data
@@ -1134,15 +1140,7 @@ def VISAR(run, name="KEPLER1", config_file=None):
         ValueError: If the provided name is not one of the valid VISAR device
             names.
     """
-    if name == "SOP":
-        _V = _StreakCamera
-    elif name == "VISAR_1w":
-        _V = _VISAR_1w
-    elif name in ("KEPLER1", "KEPLER2"):
-        _V = _KEPLER
-    else:
-        raise ValueError(f'name must be one of {", ".join(VISAR_DEVICES)}')
-    return _V(run, name=name, config_file=config_file)
+    return _VISARRun(run, config_file).camera(name)
 
 
 if __name__ == "__main__":

@@ -6,10 +6,9 @@ import logging
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-from extra_data import open_run
 from kafka import KafkaConsumer
 
-from hed_6659.visar import VISAR, VISAR_DEVICES
+from hed_6659.visar import save_visar_run
 from hed_6659.xrd.varex import XRDProcessor
 
 
@@ -42,16 +41,6 @@ kafka_events = ['daq_run_complete']
 # )
 
 
-def _process_visar(proposal, run, visar):
-    try:
-        r = open_run(proposal, run)
-        v = VISAR(r, visar, config_file=VISAR_CONFIG)
-    except Exception:
-        log.warning(f'VISAR {visar} processing failed', exc_info=True)
-        return None, visar, False
-    return v, visar, True
-
-
 def _process_varex(proposal, run):
     try:
         xrd = XRDProcessor(proposal, run, str(HEXRD_SOURCE), str(HEXRD_TARGET), str(PONI), OUTPUT / "VAREX")
@@ -63,26 +52,14 @@ def _process_varex(proposal, run):
 
 
 def process(proposal, run):
-    with ProcessPoolExecutor() as executor:
-        futures = []
-
-        for visar in VISAR_DEVICES:
-            futures.append(executor.submit(_process_visar, proposal, run, visar))
-        futures.append(executor.submit(_process_varex, proposal, run))
-
-        for future in futures:
-            component, name, success = future.result()
-            try:
-                if component is not None:
-                    component.save(OUTPUT / "VISAR")
-            except Exception:
-                log.warning(f'{name} saving failed', exc_info=True)
-                success = False
-
-            if success:
-                log.info(f'{name} processed successfully')
-            else:
-                log.info(f'{name} processing failed')
+    with ProcessPoolExecutor(max_workers=2) as executor:
+        visar = executor.submit(
+            save_visar_run, proposal, run, VISAR_CONFIG, OUTPUT / "VISAR"
+        )
+        varex = executor.submit(_process_varex, proposal, run)
+        visar.result()
+        _, name, success = varex.result()
+        log.info("%s processing %s", name, "succeeded" if success else "failed")
 
 
 # for record in conns:
@@ -106,10 +83,9 @@ if __name__ == '__main__':
     import sys
     proposal, run, output = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 
-    global OUTPUT
     OUTPUT = Path(output) / f'r{run:04}'
     OUTPUT.mkdir(parents=True, exist_ok=True)
-    (OUTPUT / "VISAR").mkdir()
-    (OUTPUT / "VAREX").mkdir()
+    (OUTPUT / "VISAR").mkdir(exist_ok=True)
+    (OUTPUT / "VAREX").mkdir(exist_ok=True)
 
     process(proposal, run)

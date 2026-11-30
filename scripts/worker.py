@@ -9,8 +9,7 @@ import toml
 import pyFAI
 import numpy as np
 
-from extra_data import open_run
-from hed_6659.visar import VISAR, VISAR_DEVICES
+from hed_6659.visar import save_visar_run
 from hed_6659.xrd.varex import XRDProcessor
 from hed_6659.xrd.projection import Projection
 
@@ -65,17 +64,6 @@ class DataSaver:
         return run_dir_path
 
 
-def _process_visar(proposal, run, visar, config):
-    try:
-        r = open_run(proposal, run)
-        v = VISAR(r, visar, config_file=config)
-        v.compute()
-    except Exception:
-        log.warning(f'VISAR {visar} processing failed', exc_info=True)
-        return None, visar, False
-    return v, visar, True
-
-
 def _process_varex(proposal, run, output, config):
     try:
         config = toml.load(config)['VAREX']
@@ -112,28 +100,12 @@ def executor(proposal, run, config, output):
         except Exception as e:
             print(f"Error deleting {file}: {e}")
 
-    with ProcessPoolExecutor() as executor:
-        futures = []
-
-        for visar in VISAR_DEVICES:
-            futures.append(executor.submit(_process_visar, proposal, run, visar, config))
-        futures.append(executor.submit(_process_varex, proposal, run, output, config))
-
-        for future in futures:
-            component, name, success = future.result()
-            print(name, success)
-            try:
-                if component is not None:
-                    print(component.proposal_number, component.run_number)
-                    component.save((output / 'VISAR').resolve())
-            except Exception:
-                log.warning(f'{name} saving failed', exc_info=True)
-                success = False
-
-            if success:
-                log.info(f'{name} processed successfully')
-            else:
-                log.info(f'{name} processing failed')
+    with ProcessPoolExecutor(max_workers=2) as executor:
+        visar = executor.submit(save_visar_run, proposal, run, config, output / "VISAR")
+        varex = executor.submit(_process_varex, proposal, run, output, config)
+        visar.result()
+        _, name, success = varex.result()
+        log.info("%s processing %s", name, "succeeded" if success else "failed")
 
 
 if __name__ == '__main__':
