@@ -26,8 +26,7 @@ def ppu_trigger(run: DataCollection, offset: int=0) -> DataCollection:
     return trains
 
 
-@cache
-def dipole_trigger(run: DataCollection, offset: int=0) -> DataCollection:
+def dipole_trigger(run: DataCollection, offset: int=0) -> np.ndarray:
     """Select train IDs based on Dipole trigger information from a DataCollection."""
     if "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE" not in run.control_sources:
         return np.array([])

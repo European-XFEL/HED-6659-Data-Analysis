@@ -25,6 +25,7 @@ from scipy.interpolate import griddata
 from scipy.ndimage import zoom
 from scipy.stats import median_abs_deviation
 
+from .devices import VISAR_DEVICES
 from .shock import group_shocks, shock_candidates
 from ..utils import ppu_trigger, dipole_trigger, dipole_ppu_open, save_tiff, sample_name
 
@@ -32,33 +33,6 @@ __all__ = ["VISAR"]
 
 
 log = logging.getLogger(__name__)
-
-
-VISAR_DEVICES = {
-    "KEPLER1": {
-        "arm": "COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_1",
-        "trigger": "HED_EXP_VISAR/TSYS/ARM_1_TRIG",
-        "detector": ("HED_SYDOR_TEST/CAM/KEPLER_1:daqOutput", "data.image.pixels"),
-        "ctrl": "HED_SYDOR_TEST/CTRL/CONTROL_UNIT_1",
-    },
-    "KEPLER2": {
-        "arm": "COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_2",
-        "trigger": "HED_EXP_VISAR/TSYS/ARM_2_TRIG",
-        "detector": ("HED_SYDOR_TEST/CAM/KEPLER_2:daqOutput", "data.image.pixels"),
-        "ctrl": "HED_SYDOR_TEST/CTRL/CONTROL_UNIT_2",
-    },
-    "VISAR_1w": {
-        "arm": "COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_3",
-        "trigger": "HED_EXP_VISAR/TSYS/ARM_3_TRIG",
-        "detector": ("HED_EXP_VISAR/EXP/ARM_3_STREAK:daqOutput", "data.image.pixels"),
-        "ctrl": "HED_EXP_VISAR/EXP/ARM_3_STREAK",
-    },
-    "SOP": {
-        "trigger": "HED_EXP_VISAR/TSYS/SOP_TRIG",
-        "detector": ("HED_EXP_VISAR/EXP/SOP_STREAK:daqOutput", "data.image.pixels"),
-        "ctrl": "HED_EXP_VISAR/EXP/SOP_STREAK",
-    },
-}
 
 
 def remap(image, source, target):
