@@ -61,6 +61,24 @@ class TrainIdMatch:
     offset: int | None = None
 
 
+def _ordered_windows(windows: Iterable[OffsetWindow]) -> tuple[OffsetWindow, ...]:
+    """Validate inclusive trigger ranges and put windows in lookup order."""
+    ordered = list(windows)
+    if any(not isinstance(window, OffsetWindow) for window in ordered):
+        raise TypeError("windows must contain OffsetWindow instances")
+    ordered.sort(
+        key=lambda window: -1 if window.first_trigger is None else window.first_trigger
+    )
+    for previous, following in zip(ordered, ordered[1:]):
+        if (
+            previous.last_trigger is None
+            or following.first_trigger is None
+            or following.first_trigger <= previous.last_trigger
+        ):
+            raise ValueError("OffsetWindow trigger validity ranges must not overlap")
+    return tuple(ordered)
+
+
 def match_train_ids(
     triggers: Iterable[int],
     recorded_ids: Iterable[int],
@@ -79,19 +97,11 @@ def match_train_ids(
         raise ValueError("trigger IDs must be unique")
     observations = sorted(_train_id(value, "recorded ID") for value in recorded_ids)
 
-    ordered_windows = list(windows)
-    if any(not isinstance(window, OffsetWindow) for window in ordered_windows):
-        raise TypeError("windows must contain OffsetWindow instances")
-    ordered_windows.sort(
-        key=lambda window: -1 if window.first_trigger is None else window.first_trigger
-    )
+    ordered_windows = _ordered_windows(windows)
     starts = [
         -1 if window.first_trigger is None else window.first_trigger
         for window in ordered_windows
     ]
-    for previous, start in zip(ordered_windows, starts[1:]):
-        if previous.last_trigger is None or start <= previous.last_trigger:
-            raise ValueError("OffsetWindow trigger validity ranges must not overlap")
 
     candidates_by_trigger: list[tuple[int, ...] | None] = []
     claims: Counter[int] = Counter()

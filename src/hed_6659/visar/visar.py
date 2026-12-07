@@ -7,6 +7,8 @@ used for the VISAR device at the HED instrument at European XFEL.
 import json
 import logging
 from bisect import bisect_left
+from dataclasses import asdict
+from collections import Counter
 from functools import cache, cached_property, wraps
 from inspect import getmembers, ismethod
 from math import ceil
@@ -25,6 +27,7 @@ from scipy.interpolate import griddata
 from scipy.ndimage import zoom
 from scipy.stats import median_abs_deviation
 
+from .association import TrainIdMatch, _ordered_windows, match_train_ids
 from .devices import VISAR_DEVICES
 from .shock import group_shocks, shock_candidates
 from ..utils import ppu_trigger, dipole_trigger, dipole_ppu_open, save_tiff, sample_name
@@ -520,8 +523,23 @@ class _StreakCamera(SaveFriend):
                 "calibration": json.dumps(self.cal.config),
                 "run_number": self.run_number,
                 "proposal_number": self.proposal_number,
+                "frame_selection": self._selection_metadata(),
             },
         )
+
+    def _selection_metadata(self):
+        windows = self._cameras.camera_windows.get(self.name)
+        if self._dipole_trigger_ids:
+            method = "offset_windows" if windows is not None else "ordered_frames"
+        else:
+            method = "shutter" if self.shot_frames else "no_trigger"
+        selection = {
+            "method": method,
+            "shot_frames": list(self.shot_frames.items()),
+            "windows": [asdict(window) for window in windows or ()],
+            "matches": [asdict(match) for match in self.frame_matches or ()],
+        }
+        return json.dumps(selection)
 
     def __repr__(self):
         return f"<{type(self).__name__} {self.name}>"
@@ -584,7 +602,10 @@ class _StreakCamera(SaveFriend):
 
         info_str += f'\n\n  Train ID (shots): {format_train_ids(_train_ids("shot"))}'
         info_str += f'\n  Train ID (ref.): {format_train_ids(_train_ids("reference"))}'
-        info_str += f"\n\n Sample ID: {', '.join(sample_name(self.run, int(tid)) for tid in _train_ids('shot'))}"
+        if self.frame_matches:
+            for match in self.frame_matches:
+                info_str += f"\n  Trigger {match.trigger_id}: {match.status} {list(match.candidate_ids)}"
+        info_str += f"\n\n Sample ID: {', '.join(sample_name(self.run, tid) for tid in self.shot_frames)}"
         return info_str
 
     @_cache(name="Difference X-drive")
@@ -628,13 +649,43 @@ class _StreakCamera(SaveFriend):
         return by_id[self.coords.trainId.values]
 
     @cached_property
-    def _frame_selection(self):
+    def _recorded_frame_ids(self):
         detector = self.run[self.visar["detector"]]
-        frames = detector.drop_empty_trains().train_id_coordinates().tolist()
-        triggers = dipole_trigger(self.run).tolist()
+        return detector.train_id_coordinates().tolist()
+
+    @cached_property
+    def _dipole_trigger_ids(self):
+        return dipole_trigger(self.run).tolist()
+
+    @cached_property
+    def frame_matches(self) -> tuple[TrainIdMatch, ...] | None:
+        """Return the configured association results for the DiPOLE triggers.
+
+        Cameras without offset windows return None. With windows and no
+        DiPOLE triggers, the result is empty even for shutter-selected shots.
+        """
+        windows = self._cameras.camera_windows.get(self.name)
+        if windows is None:
+            return None
+        return tuple(
+            match_train_ids(self._dipole_trigger_ids, self._recorded_frame_ids, windows)
+        )
+
+    @cached_property
+    def _frame_selection(self):
+        frames = self._recorded_frame_ids
+        triggers = self._dipole_trigger_ids
+        matches = self.frame_matches
         if triggers:
-            offset = int(self.name == "VISAR_1w" and self.run_number > 346)
-            shots = _match_shot_frames(triggers, frames, offset)
+            if matches is None:
+                offset = int(self.name == "VISAR_1w" and self.run_number > 346)
+                shots = _match_shot_frames(triggers, frames, offset)
+            else:
+                shots = {
+                    match.trigger_id: match.recorded_id
+                    for match in matches
+                    if match.status == "matched"
+                }
         elif self.proposal_number == 6659:
             return {}, None
         else:
@@ -642,7 +693,22 @@ class _StreakCamera(SaveFriend):
             open_trains = set(dipole_ppu_open(self.run).values.tolist())
             shots = {frame: frame for frame in frames if frame in open_trains}
 
-        exposed = set(ppu_trigger(self.run)) | set(triggers) | set(shots.values())
+        ppu_triggers = set(ppu_trigger(self.run))
+        exposed = ppu_triggers | set(triggers) | set(shots.values())
+        if matches is not None:
+            # PPU-only exposures can affect reference selection without defining shots.
+            ppu_only_matches = match_train_ids(
+                ppu_triggers.difference(triggers),
+                frames,
+                self._cameras.camera_windows[self.name],
+            )
+            for match in (*matches, *ppu_only_matches):
+                if match.status == "unconfigured":
+                    return shots, None
+                exposed.update(match.candidate_ids)
+            # Selecting a repeated train ID would load multiple reference images.
+            exposed.update(frame for frame, count in Counter(frames).items() if count > 1)
+
         reference = next((frame for frame in frames if frame not in exposed), None)
         return shots, reference
 
@@ -727,7 +793,12 @@ class _StreakCamera(SaveFriend):
             fig, ax = plt.subplots(figsize=(9, 5))
 
         tid_str = f"{type_} ({frame_index + 1}/{frames.trainId.size}), tid:{train_id}"
-        sample_str = f"sample: {sample_name(self.run, train_id)}"
+        sample_train = train_id
+        if type_ == "shot":
+            sample_train = next(t for t, frame in self.shot_frames.items() if frame == train_id)
+            if sample_train != train_id:
+                tid_str += f", trigger:{sample_train}"
+        sample_str = f"sample: {sample_name(self.run, sample_train)}"
         ax.set_title(f"{self.format(compact=True)}, {tid_str}\n{sample_str}")
         ax.set_ylabel(f'Distance [{space_axis.attrs.get("units", "?")}]')
         ax.set_xlabel(f'Time [{time_axis.attrs.get("units", "?")}]')
@@ -922,7 +993,11 @@ class _StreakCamera(SaveFriend):
         if self.coords.trainId.size == 0:
             # nothing to compute
             with open(output/ f"{self.name}_p{self.proposal_number:06}_r{self.run_number:04}_NO_SHOT.txt", "w") as f:
-                f.write("NO SHOT IN FOR THIS RUN")
+                if self.frame_matches:
+                    f.write("No camera frame could be selected for the recorded triggers.\n")
+                    f.write(self.dataset.attrs["frame_selection"])
+                else:
+                    f.write("NO SHOT IN FOR THIS RUN")
             return
 
         # save info at text
@@ -1051,9 +1126,14 @@ class _VISAR_1w(_VISAR):
 class _VISARRun:
     """Share corrected camera images and the per-shot breakout analysis within a run."""
 
-    def __init__(self, run, config_file):
+    def __init__(self, run, config_file, *, camera_windows=None):
         self.run = run
         self.config_file = config_file
+        self.camera_windows = {}
+        for name, windows in (camera_windows or {}).items():
+            if name not in VISAR_DEVICES:
+                raise ValueError(f"Unknown camera in camera_windows: {name}")
+            self.camera_windows[name] = _ordered_windows(windows)
         self.cameras = {}
 
     def camera(self, name):
@@ -1079,9 +1159,11 @@ class _VISARRun:
         return {trigger: group_shocks(times) for trigger, times in candidates.items()}
 
 
-def save_visar_run(proposal, run_number, config_file, output):
-    """Write the streak camera products with a shared breakout result for each shot."""
-    cameras = _VISARRun(open_run(proposal, run_number), config_file)
+def save_visar_run(proposal, run_number, config_file, output, *, camera_windows=None):
+    """Write camera products using the same per-camera offset windows as VISAR()."""
+    cameras = _VISARRun(
+        open_run(proposal, run_number), config_file, camera_windows=camera_windows
+    )
     for name in VISAR_DEVICES:
         try:
             cameras.camera(name).save(output)
@@ -1091,7 +1173,7 @@ def save_visar_run(proposal, run_number, config_file, output):
             log.info("%s processed successfully", name)
 
 
-def VISAR(run, name="KEPLER1", config_file=None):
+def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None):
     """Create a VISAR object based on the specified device name.
 
     For VISAR cameras, shocks() combines phase and amplitude crossings from
@@ -1105,6 +1187,13 @@ def VISAR(run, name="KEPLER1", config_file=None):
         config_file (str, optional): Path to the
             configuration file for the VISAR device. If provided, it will be
             used to initialize the CalibrationData.
+        camera_windows (mapping, optional): OffsetWindow sequences keyed by camera
+            name, including other cameras used for shock pooling. Each window
+            bounds the recorded frame tag minus the DiPOLE trigger ID. For example,
+            use `{"SOP": [OffsetWindow(0, 1)]}` for proposal 6659 runs 236–241.
+            A camera omitted from the mapping uses its existing frame-order rule.
+            An explicitly empty sequence leaves its triggers unconfigured.
+            Inspect `camera.frame_matches` for candidates and match status.
 
     Returns:
         _StreakCamera: An instance of the appropriate VISAR class based on the
@@ -1114,7 +1203,7 @@ def VISAR(run, name="KEPLER1", config_file=None):
         ValueError: If the provided name is not one of the valid VISAR device
             names.
     """
-    return _VISARRun(run, config_file).camera(name)
+    return _VISARRun(run, config_file, camera_windows=camera_windows).camera(name)
 
 
 if __name__ == "__main__":
