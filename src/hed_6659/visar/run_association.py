@@ -22,11 +22,13 @@ _SOURCE_KEYS = {
 
 
 def dipole_offset_windows(source_windows):
-    """Resolve energy and delay windows, defaulting each control to its trigger tag."""
-    windows = {name: (OffsetWindow(0, 0),) for name in DIPOLE_SCALAR_KEYS}
+    """Resolve per-channel windows, defaulting to the authoritative trigger tag."""
+    windows = {
+        name: (OffsetWindow(0, 0),) for name in (*DIPOLE_SCALAR_KEYS, "dipole_trace")
+    }
     for name, configured in (source_windows or {}).items():
         if name not in windows:
-            raise ValueError(f"Unknown scalar in dipole_windows: {name}")
+            raise ValueError(f"Unknown channel in dipole_windows: {name}")
         windows[name] = _ordered_windows(configured)
     return windows
 

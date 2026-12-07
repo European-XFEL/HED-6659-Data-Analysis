@@ -25,10 +25,11 @@ from extra_data import KeyData, by_id, open_run
 from extra_data.exceptions import PropertyNameError, SourceNameError
 from scipy.interpolate import griddata
 from scipy.ndimage import zoom
-from scipy.stats import median_abs_deviation
 
 from .association import TrainIdMatch, _ordered_windows, match_train_ids
 from .devices import VISAR_DEVICES
+from .power import power_traces
+from .scope import read_scope
 from .run_association import DIPOLE_SCALAR_KEYS, dipole_offset_windows
 from .shock import group_shocks, shock_candidates
 from ..utils import ppu_trigger, dipole_trigger, dipole_ppu_open, save_tiff, sample_name
@@ -71,63 +72,6 @@ def format_train_ids(data):
         out += f" ..{str(value)[-ndigits:]}"
     out += "]"
     return out
-
-
-def find_max(data: xr.DataArray, n: int, dim='dim_0') -> np.ndarray:
-    """
-    Find indices of rows containing the n largest maximum values along the second axis.
-    Returns row indices in their original order, not sorted by value.
-
-    Args:
-        data: 2D xarray DataArray
-        n: Number of rows to return
-
-    Returns:
-        numpy array of row indices in original order
-    """
-    # Get the maximum values along axis 1
-    max_vals = data.max(dim=data.dims[1])
-
-    # Get indices of n largest values
-    top_n_idx = np.argpartition(max_vals, -n)[-n:]
-    # Sort indices by their position, not by value
-    return np.sort(top_n_idx).tolist()
-
-
-def largest_group(arr):
-    """
-    Find the largest contiguous group in a sorted array of integers.
-
-    Parameters:
-        arr (numpy.ndarray): 1D sorted array of integers
-
-    Returns:
-        array containing the contiguous sequence
-    """
-    if len(arr) == 0:
-        return arr[0:0]
-
-    current_start = 0
-    current_length = 1
-    start = 0
-    length = 1
-
-    for i in range(1, len(arr)):
-        if arr[i] == arr[i - 1] + 1:
-            current_length += 1
-        else:
-            if current_length > length:
-                length = current_length
-                start = current_start
-            current_start = i
-            current_length = 1
-
-    # Check one last time in case the longest sequence was at the end
-    if current_length > length:
-        length = current_length
-        start = current_start
-
-    return arr[start : start + length]
 
 
 def _match_shot_frames(triggers, frames, offset):
@@ -232,10 +176,11 @@ class SaveFriend:
 
 
 class DIPOLE(SaveFriend):
-    """Align the DiPOLE energy and delay controls with shots or camera frames.
+    """Align DiPOLE controls and scope traces with shots or camera frames.
 
-    Both controls use the exact physical trigger tag by default. Overriding
-    either channel in `dipole_windows` specifies its recorded-tag offsets.
+    All channels use the exact physical trigger tag by default. For a scope
+    trace, `dipole_windows` applies to the logical acquisition tag after
+    unpacking. For each control, it applies to the recorded control tag.
     Shutter-selected shots use the camera's recorded tag directly, as does the
     reference delay used for calibration. Reference energy is NaN.
     """
@@ -274,9 +219,6 @@ class DIPOLE(SaveFriend):
         for name, quantity in self._quantities():
             if name.startswith("_"):
                 continue
-            if name == 'trace':
-                continue
-
             value = quantity()
             value = value[value.type == 'shot']
             name = value.name
@@ -372,99 +314,39 @@ class DIPOLE(SaveFriend):
     def energy(self):
         return self._scalar("dipole_energy")
 
-    @_cache(name="Trace")
-    def trace(self, threshold_sigma: float = 3.0, margin: int = 5):
-        """
-        Find DiPOLE power signals
-
-        Parameters:
-            threshold_sigma (float): The number of standard deviations above the median
-                to use as the threshold for detecting significant signals in the traces.
-                Default is 3.0.
-            margin (int): The additional margin in nanoseconds around the detected dipole
-                signal. This is used to extend the trace. Default is 5.
-
-        Returns:
-            xr.DataArray: A DataArray containing the extracted power signals for each
-            train ID, with time coordinates adjusted according to the specified margin.
-            The dimensions are ["trainId", "time [ns]"], and the data is in Watts (W).
-        """
-        run = open_run(self.proposal_number, self.run_number)
-        try:
-            run['HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST']
-            run["HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output"]
-        except SourceNameError:
-            return xr.DataArray([])
-
-        sample_rate = run['HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST', 'samplerate'].as_single_value()  # Hz
-        dt = 1e9 / sample_rate  # [ns]
-        margin = int(margin / dt)  # margin in # sample
-
-        scope = run["HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", "ch1.corrected"]
-        traces = scope.xarray()
-
-        # train ID of the dipole trace is not reliable
-        shot_ids = dipole_trigger(run)
-        n_shots = shot_ids.size
-        indices = find_max(traces, n_shots)
-        traces = traces[indices]
-
-        energy = self.energy()
-        energy = energy[energy.type == "shot"].data
-
-        noise_std = median_abs_deviation(traces, axis=1, scale="normal")
-        threshold = traces.median(axis=1) + threshold_sigma * noise_std
-
-        power_traces = []
-        durations = []
-        for trace, thresh, nrj in zip(traces, threshold, energy):
-            indices = largest_group(np.where(trace > thresh)[0])
-            if indices.size == 0:
-                continue
-            start, stop = indices[0], min(trace.size, indices[-1] + 1)
-
-            dipole_duration = (stop - start) * dt * 1e-9  # [s]
-            durations.append(dipole_duration / 1e-9)
-            scaling = nrj / (trace[start:stop].sum() * dipole_duration)
-            power = (
-                trace[max(0, start - margin) : min(stop + margin, trace.size)] * scaling
-            )
-            power_traces.append(power)
-
-        if len(power_traces) == 0:
-            return xr.DataArray([])
-
-        longest_trace = max(power_traces, key=len).size
-        time_coord = (np.arange(longest_trace) - margin) * dt  # [ns]
-
-        out = np.full((traces.shape[0], longest_trace), np.nan)
-        for idx, power in enumerate(power_traces):
-            out[idx, :power.size] = power
-
-        return xr.DataArray(
-            out,
-            coords={"time [ns]": time_coord, "trainId": shot_ids},
-            dims=["trainId", "time [ns]"],
-            name="Power",
-            attrs={"units": "W", "durations": durations},
+    def _power_traces(self, threshold_sigma, margin):
+        if not np.isfinite(threshold_sigma) or threshold_sigma < 0:
+            raise ValueError("threshold_sigma must be finite and nonnegative")
+        if not np.isfinite(margin) or margin < 0:
+            raise ValueError("margin must be finite and nonnegative")
+        if not hasattr(self, "_scope"):
+            self._scope = read_scope(self.run) if self._trigger_ids else None
+        return power_traces(
+            self._scope, self._trigger_ids, self._shot_frames, self._dipole_windows["dipole_trace"],
+            self.energy(), threshold_sigma, margin,
         )
 
+    @_cache(name="Trace")
+    def _default_trace(self):
+        return self._power_traces(3.0, 5)
 
-# class DIPOLE1(DIPOLE):
-#     def __init__(self, run):
-#         # shots = dipole_trigger(run, offset=-20).tolist()
-#         # self.run = run.select_trains(by_id[shots])
-#         # self.dataset = xr.Dataset(coords={'trainId': self.run.train_ids})
+    def trace(self, threshold_sigma: float = 3.0, margin: float = 5):
+        """Return one power trace per shot row, with time in ns relative to pulse onset.
 
-#         # shots = dipole_trigger(run).tolist()
-#         self.name = 'DiPOLE'
-#         traces = run["HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", 'ch1.corrected'].xarray()
-#         tmax = traces.max(dim='dim_0').argmax().data.tolist()
-#         tid = traces[int(tmax)].trainId.data.tolist()
-#         self.run_trace = run.select_trains(by_id[[int(tid)]])
+        A shot is associated with a logical scope acquisition before pulse
+        detection. Missing acquisitions, undetected pulses and reference rows
+        have no finite power samples. The durations attribute follows trainId
+        order. The train_id_association attribute records the raw storage tag
+        and sample slice used for each waveform.
 
-#         self.run = run.select_trains(by_id[dipole_trigger(run).tolist()])
-#         self.dataset = xr.Dataset(coords={'trainId': self.run.train_ids})
+        Threshold is measured in robust standard deviations above the median.
+        Margin is the time in ns to keep on each side of the pulse. Custom
+        parameters return an independent result. compute() and HDF5 exports
+        use the defaults.
+        """
+        if threshold_sigma == 3.0 and margin == 5:
+            return self._default_trace()
+        return self._power_traces(threshold_sigma, margin)
 
 
 class CalibrationData:
@@ -1270,7 +1152,8 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
             An explicitly empty sequence leaves its triggers unconfigured.
             Inspect `camera.frame_matches` for candidates and match status.
         dipole_windows (mapping, optional): OffsetWindow sequences for
-            `dipole_energy` and `dipole_delay`. Each defaults to an exact match
+            `dipole_energy`, `dipole_delay` and `dipole_trace` (logical scope
+            acquisition tags). Each defaults to an exact match
             at the physical trigger ID. The camera's `dipole.energy()` and
             `dipole.delay()` expose those values at its recorded frame IDs.
             Unresolved shot measurements are NaN.

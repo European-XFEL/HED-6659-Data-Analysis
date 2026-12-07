@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -41,6 +42,7 @@ class RecordedRun:
         self.keys = keys
         self.camera_controls = camera_controls
         self.control_sources = {TRIGGER_SOURCE, ENERGY_KEY[0], DELAY_KEY[0]}
+        self.instrument_sources = set()
         self.train_ids = sorted(
             {tid for key in keys.values() for tid in key.train_id_coordinates()}
         )
@@ -188,9 +190,8 @@ def test_unresolved_scalars_include_triggers_with_no_camera_frame(recorded_run):
         assert [match["candidate_ids"] for match in matches] == candidates
 
 
-def test_scalar_diagnostics_round_trip_to_hdf5(recorded_run, monkeypatch, tmp_path):
+def test_scalar_diagnostics_round_trip_to_hdf5(recorded_run, tmp_path):
     run = recorded_run([100], energy=[(101, 22)], delay=[(100, 4)])
-    monkeypatch.setattr(visar, "open_run", lambda *args: run)
     dipole = DIPOLE(None, run, dipole_windows={"dipole_energy": [OffsetWindow(1, 1)]})
     path = tmp_path / "run.h5"
 
@@ -232,3 +233,228 @@ def test_shutter_selected_shots_read_scalars_at_the_recorded_frame(
     diagnostics = json.loads(camera.dipole.energy().attrs["train_id_association"])
     assert diagnostics["shot_method"] == "shutter"
     assert diagnostics["matches"] == []
+
+
+@pytest.fixture
+def scope_reads(monkeypatch):
+    def install(waveforms):
+        reads = []
+
+        def read(tag):
+            reads.append(tag)
+            return waveforms[tag]
+
+        monkeypatch.setattr(
+            visar,
+            "read_scope",
+            lambda run: SimpleNamespace(
+                tags=np.array(sorted(waveforms), dtype=np.uint64),
+                sample_rate=1e9,
+                read=read,
+            ),
+        )
+        return reads
+
+    return install
+
+
+@pytest.mark.parametrize("middle_capture", [False, True], ids=["absent", "flat"])
+def test_trace_associates_acquisitions_to_shots_and_camera_rows(
+    recorded_run, scope_reads, middle_capture
+):
+    samples = np.zeros(32)
+    samples[10:13] = [10, 20, 10]
+    waveforms = {
+        80: (samples * 100, 80, 0),
+        101: (samples, 91, 32),
+        103: (samples * 100, 91, 64),
+        123: (samples * 100, 123, 0),
+        141: (samples * 2, 141, 0),
+        143: (samples * 100, 141, 32),
+    }
+    if middle_capture:
+        waveforms[121] = (np.zeros_like(samples), 121, 0)
+    reads = scope_reads(waveforms)
+    run = recorded_run(
+        [100, 120, 140],
+        energy=[(100, 12), (120, 120), (140, 24), (143, 143)],
+        cameras={"KEPLER1": [80, 103, 123, 143]},
+    )
+    windows = {"dipole_trace": [OffsetWindow(1, 1)]}
+    standalone = DIPOLE(None, run, dipole_windows=windows)
+    camera = VISAR(
+        run,
+        camera_windows={"KEPLER1": [OffsetWindow(3, 3)]},
+        dipole_windows=windows,
+    )
+
+    shot_trace = standalone.trace()
+    camera_trace = camera.dipole.trace()
+
+    assert shot_trace.name == camera_trace.name == "Trace"
+    assert shot_trace.dims == camera_trace.dims == ("trainId", "time [ns]")
+    assert shot_trace.attrs["units"] == camera_trace.attrs["units"] == "W"
+    assert shot_trace.trainId.values.tolist() == [100, 120, 140]
+    assert camera_trace.trainId.values.tolist() == [80, 103, 123, 143]
+    assert camera_trace.type.values.tolist() == ["reference", "shot", "shot", "shot"]
+    assert np.isnan(camera_trace.sel(trainId=80)).all()
+    assert np.isnan(camera_trace.sel(trainId=123)).all()
+    np.testing.assert_allclose(camera_trace.values[1:], shot_trace.values)
+    np.testing.assert_allclose(shot_trace.attrs["durations"], [3, np.nan, 3])
+    np.testing.assert_allclose(camera_trace.attrs["durations"], [np.nan, 3, np.nan, 3])
+
+    # The second detected pulse uses the energy for trigger 140 even when
+    # trigger 120 supplies no pulse. Power retains the pulse-duration scaling.
+    for frame, energy in [(103, 12), (143, 24)]:
+        pulse = camera_trace.sel(trainId=frame, **{"time [ns]": slice(0, 2)})
+        expected = np.array([0.25, 0.5, 0.25]) * energy / 3e-9
+        np.testing.assert_allclose(pulse.values, expected)
+
+    diagnostics = json.loads(camera_trace.attrs["train_id_association"])
+    assert diagnostics["matches"] == association_matches(shot_trace)
+    assert diagnostics["matches"] == [
+        {
+            "trigger_id": trigger,
+            "candidate_ids": [trigger + 1] if present else [],
+            "status": "matched" if present else "missing",
+            "recorded_id": trigger + 1 if present else None,
+            "offset": 1 if present else None,
+        }
+        for trigger, present in [(100, True), (120, middle_capture), (140, True)]
+    ]
+    expected_acquisitions = [(100, 101, 91, 32), (140, 141, 141, 0)]
+    if middle_capture:
+        expected_acquisitions.insert(1, (120, 121, 121, 0))
+    fields = ("trigger_id", "acquisition_tag", "storage_tag", "sample_start")
+    assert [
+        tuple(waveform[key] for key in fields) for waveform in diagnostics["waveforms"]
+    ] == expected_acquisitions
+    assert [waveform["sample_count"] for waveform in diagnostics["waveforms"]] == [
+        samples.size
+    ] * len(expected_acquisitions)
+    assert [waveform["pulse_status"] for waveform in diagnostics["waveforms"]] == (
+        ["detected", "no_pulse", "detected"]
+        if middle_capture
+        else ["detected", "detected"]
+    )
+    assert sorted(reads) == sorted(
+        [acquisition[1] for acquisition in expected_acquisitions] * 2
+    )
+
+
+def test_trace_resolves_competing_triggers_without_camera_frames(
+    recorded_run, scope_reads
+):
+    samples = np.r_[np.zeros(8), np.ones(4), np.zeros(8)]
+    reads = scope_reads({103: (samples, 103, 0), 121: (samples, 121, 0)})
+    run = recorded_run(
+        [100, 102, 120],
+        energy=[(100, 12), (102, 15), (120, 24)],
+        cameras={"KEPLER1": [110, 130]},
+    )
+    camera = VISAR(
+        run,
+        camera_windows={"KEPLER1": [OffsetWindow(10, 10)]},
+        dipole_windows={"dipole_trace": [OffsetWindow(1, 3)]},
+    )
+
+    trace = camera.dipole.trace()
+
+    assert trace.trainId.values.tolist() == [110, 130]
+    assert np.isnan(trace.sel(trainId=110)).all()
+    assert np.isfinite(trace.sel(trainId=130)).any()
+    matches = association_matches(trace)
+    assert [match["trigger_id"] for match in matches] == [100, 102, 120]
+    assert [match["status"] for match in matches] == [
+        "ambiguous",
+        "ambiguous",
+        "matched",
+    ]
+    assert [match["candidate_ids"] for match in matches] == [[103], [103], [121]]
+    assert reads == [121]
+
+
+def test_reference_only_trace_reports_scope_match_without_reading_it(
+    recorded_run, scope_reads
+):
+    reads = scope_reads({100: (np.ones(8), 100, 0)})
+    run = recorded_run([100], energy=[(100, 12)], cameras={"KEPLER1": [80]})
+    camera = VISAR(run, camera_windows={"KEPLER1": [OffsetWindow(3, 3)]})
+
+    trace = camera.dipole.trace()
+
+    assert trace.trainId.values.tolist() == [80]
+    assert trace.type.values.tolist() == ["reference"]
+    assert trace.shape == (1, 0)
+    np.testing.assert_allclose(trace.attrs["durations"], [np.nan])
+    diagnostics = json.loads(trace.attrs["train_id_association"])
+    assert diagnostics["matches"] == [
+        {
+            "trigger_id": 100,
+            "candidate_ids": [100],
+            "status": "matched",
+            "recorded_id": 100,
+            "offset": 0,
+        }
+    ]
+    assert diagnostics["waveforms"] == reads == []
+
+
+def test_trace_parameters_preserve_onset_and_export_defaults(
+    recorded_run, scope_reads, tmp_path
+):
+    samples = np.tile([-1.0, 1.0], 16)
+    samples[1:5] = 25
+    later_samples = np.tile([-1.0, 1.0], 16)
+    later_samples[10:14] = 25
+    scope_reads({100: (samples, 100, 0), 120: (later_samples, 120, 0)})
+    dipole = DIPOLE(None, recorded_run([100, 120], energy=[(100, 12), (120, 24)]))
+
+    narrow = dipole.trace(margin=1)
+    np.testing.assert_array_equal(narrow["time [ns]"], np.arange(-1, 5))
+
+    path = tmp_path / "trace.h5"
+    dipole.to_h5(path, "DiPOLE")
+
+    default = dipole.trace()
+    np.testing.assert_array_equal(default["time [ns]"], np.arange(-5, 9))
+    edge_pulse = default.sel(trainId=100)
+    assert np.isnan(edge_pulse.sel(**{"time [ns]": slice(-5, -2)})).all()
+    assert edge_pulse.sel(**{"time [ns]": -1}).item() < 0
+    assert edge_pulse.sel(**{"time [ns]": 0}).item() == pytest.approx(12 / (4 * 4e-9))
+    np.testing.assert_allclose(default.sel(**{"time [ns]": slice(-1, 4)}), narrow)
+
+    high_threshold = dipole.trace(threshold_sigma=20)
+    assert np.isnan(high_threshold).all()
+    assert np.isnan(high_threshold.attrs["durations"]).all()
+    xr.testing.assert_identical(dipole.trace(), default)
+
+    with xr.open_dataset(path, group="DiPOLE", engine="h5netcdf") as saved:
+        np.testing.assert_allclose(saved.Trace, default)
+        np.testing.assert_array_equal(saved["time [ns]"], default["time [ns]"])
+        np.testing.assert_allclose(saved.Trace.attrs["durations"], [4, 4])
+        assert (
+            saved.Trace.attrs["train_id_association"]
+            == default.attrs["train_id_association"]
+        )
+
+
+def test_no_scope_keeps_rows_and_allows_scalar_export(recorded_run, tmp_path):
+    dipole = DIPOLE(
+        None, recorded_run([100, 120], energy=[(100, 12)], delay=[(120, 4)])
+    )
+    path = tmp_path / "no_scope.h5"
+
+    dipole.to_h5(path, "DiPOLE")
+
+    with xr.open_dataset(path, group="DiPOLE", engine="h5netcdf") as saved:
+        assert saved.Trace.dims == ("trainId", "time [ns]")
+        assert saved.trainId.values.tolist() == [100, 120]
+        assert np.isnan(saved.Trace).all()
+        np.testing.assert_allclose(saved.Trace.attrs["durations"], [np.nan, np.nan])
+        assert [match["status"] for match in association_matches(saved.Trace)] == [
+            "missing",
+            "missing",
+        ]
+        np.testing.assert_allclose(saved.Energy, [12, np.nan])
+        np.testing.assert_allclose(saved.Delay, [np.nan, 4])
