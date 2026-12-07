@@ -6,15 +6,29 @@ from extra_data import DataCollection
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
 from ..utils import dipole_trigger
-from .association import OffsetWindow, TrainIdMatch, match_train_ids
+from .association import OffsetWindow, TrainIdMatch, _ordered_windows, match_train_ids
 from .devices import VISAR_DEVICES
 
-_SOURCE_KEYS = {
-    **{name: device["detector"] for name, device in VISAR_DEVICES.items()},
-    "dipole_trace": ("HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", "ch1.corrected"),
+DIPOLE_SCALAR_KEYS = {
     "dipole_energy": ("APP_DIPOLE/MDL/DIPOLE_DIAGNOSTIC", "energy2W"),
     "dipole_delay": ("APP_DIPOLE/MDL/DIPOLE_TIMING", "actualPosition"),
 }
+
+_SOURCE_KEYS = {
+    **{name: device["detector"] for name, device in VISAR_DEVICES.items()},
+    **DIPOLE_SCALAR_KEYS,
+    "dipole_trace": ("HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", "ch1.corrected"),
+}
+
+
+def dipole_offset_windows(source_windows):
+    """Resolve energy and delay windows, defaulting each control to its trigger tag."""
+    windows = {name: (OffsetWindow(0, 0),) for name in DIPOLE_SCALAR_KEYS}
+    for name, configured in (source_windows or {}).items():
+        if name not in windows:
+            raise ValueError(f"Unknown scalar in dipole_windows: {name}")
+        windows[name] = _ordered_windows(configured)
+    return windows
 
 
 def _recorded_train_ids(run: DataCollection, key: tuple[str, str]) -> Iterable[int]:

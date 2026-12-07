@@ -279,3 +279,31 @@ def test_reprocessing_replaces_shock_times_in_hdf5(tmp_path):
             tmp_path / "run.h5", group="KEPLER1", engine="h5netcdf"
         ) as ds:
             xr.testing.assert_identical(ds, camera.dataset)
+
+
+def test_missing_delay_keeps_the_image_plottable_in_pixels(monkeypatch):
+    from matplotlib.figure import Figure
+
+    camera = object.__new__(visar._StreakCamera)
+    camera.dataset = xr.Dataset(
+        {
+            "image": (("trainId", "y", "x"), np.ones((1, 2, 3))),
+            "Time axis": (("trainId", "x"), [[np.nan] * 3]),
+            "Space axis": ("y", [-1.0, 1.0]),
+            "Difference X-drive": ("trainId", [np.nan]),
+            "Shocks": (("trainId", "Shock time"), [[4.5]]),
+        },
+        coords={"trainId": [103], "type": ("trainId", ["shot"])},
+    )
+    camera._frame_selection = ({100: 103}, None)
+    camera.run = {}
+    camera.compute = Mock()
+    camera.format = Mock(return_value="Test camera")
+    monkeypatch.setattr(visar, "sample_name", lambda run, tid: "sample")
+    figure = Figure()
+    ax = camera.plot(103, ax=figure.subplots(), fig=figure)
+
+    assert "pixel" in ax.get_xlabel()
+    assert ax.images[0].get_extent()[:2] == [0, 2]
+    assert not ax.collections
+    assert not figure.axes[1].get_xticks().size
