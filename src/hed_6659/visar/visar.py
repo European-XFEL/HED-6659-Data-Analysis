@@ -26,6 +26,7 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 from scipy.ndimage import zoom
 
 from .association import TrainIdMatch, _ordered_windows, match_train_ids
+from .axes import _time_polynomial, space_axis_um, time_axis_ns
 from .devices import VISAR_DEVICES
 from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
@@ -355,10 +356,13 @@ class CalibrationData:
         return self["dx"]
 
     @property
+    def dipole_zero_pixel(self):
+        return self["pixDipole_0ns"][f"{self.visar.sweep_time()}ns"]
+
+    @property
     def dipole_zero(self):
         """Dipole position at 0 ns delay, 0 ns sweep delay"""
-        pixel_offset = self["pixDipole_0ns"][f"{self.visar.sweep_time()}ns"]
-        return self.timepoint(pixel_offset)
+        return self.timepoint(self.dipole_zero_pixel)
 
     @property
     def fel_zero(self):
@@ -369,12 +373,14 @@ class CalibrationData:
     def reference_trigger_delay(self):
         return self["positionTrigger_ref"][f"{self.visar.sweep_time()}ns"]
 
+    @property
+    def time_coefficients(self):
+        return self["timeAxisPolynomial"][f"{self.visar.sweep_time()}ns"]
+
     @cached_property
     def timepoint(self):
         """Compute Time from pixel position in ns"""
-        constants = self["timeAxisPolynomial"][f"{self.visar.sweep_time()}ns"]
-        # Pad with leading 0 because there is no intercept for the time axis
-        return np.poly1d(np.array([0, *constants])[::-1])
+        return _time_polynomial(self.time_coefficients)
 
     @cached_property
     def _dewarp_maps(self) -> tuple[np.ndarray, np.ndarray] | None:
@@ -672,34 +678,36 @@ class _StreakCamera(SaveFriend):
     def _correct_image(self, image):
         return correct_binned_image(image)
 
+    def _fel_offset_ns(self):
+        """Use the maximum extra bunch count and final rate in the selected trains."""
+        source = "APP_DIPOLE/MDL/DIPOLE_TIMING"
+        if source not in self.sel.control_sources:
+            return 0.0
+        timing = self.sel[source]
+        extra_bunches = timing["addNbBunches"].ndarray().max()
+        rate = timing["accRepRate"].ndarray()[-1]
+        if isinstance(rate, bytes):
+            rate = rate.decode("ascii")
+        spacing_s = {"4.5 MHz": 2.215385e-07, "2.25 MHz": 4.430769e-07}[rate]
+        return extra_bunches * spacing_s * 1e9
+
     @_cache(name="Time axis")
     def _time_axis(self):
-        axis = self.cal.timepoint(np.arange(self.image().shape[-1]))
-        offset = self.cal.dipole_zero + self.dipole.delay() - self.sweep_delay()
-        # offset by xray train duration
-        if "APP_DIPOLE/MDL/DIPOLE_TIMING" in self.sel.control_sources:
-            timing = self.sel["APP_DIPOLE/MDL/DIPOLE_TIMING"]
-            extra_bunches = timing["addNbBunches"].ndarray().max()
-            rate = timing["accRepRate"].ndarray()[-1]
-            if isinstance(rate, bytes):
-                rate = rate.decode("ascii")
-            dt = {"4.5 MHz": 2.215385e-07, "2.25 MHz": 4.430769e-07}[rate]
-            fel_offset = extra_bunches * dt * 1e9
-        else:
-            fel_offset = 0
-
-        data = (
-            np.repeat(axis[None, ...], self.coords.trainId.size, axis=0)
-            - offset.data[:, None] - fel_offset
+        frames = self.coords.trainId
+        data = time_axis_ns(
+            self.image().shape[-1],
+            self.cal.time_coefficients,
+            dipole_zero_pixel=self.cal.dipole_zero_pixel,
+            dipole_delay_ns=self.dipole.delay().reindex(trainId=frames).values,
+            sweep_delay_ns=self.sweep_delay().reindex(trainId=frames).values,
+            fel_offset_ns=self._fel_offset_ns() if frames.size else 0.0,
         )
         return xr.DataArray(data, dims=["trainId", "Time"], attrs={"units": "ns"})
 
     @_cache(name="Space axis")
     def _space_axis(self):
-        axis = np.arange(self.image().shape[-2]) * self.cal.dx
-        axis = axis - axis.mean()
-
-        data = np.repeat(axis[None, ...], self.coords.trainId.size, axis=0)
+        axis = space_axis_um(self.image().shape[-2], self.cal.dx)
+        data = np.repeat(axis[None, :], self.coords.trainId.size, axis=0)
         return xr.DataArray(data, dims=["trainId", "Space"], attrs={"units": "um"})
 
     def plot(self, train_id, ax=None, fig=None, file_path=None):

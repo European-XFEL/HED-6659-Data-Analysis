@@ -12,10 +12,16 @@ __all__ = [
     "correct_kepler_image",
     "match_train_ids",
     "save_visar_run",
+    "space_axis_um",
+    "time_axis_ns",
 ]
 
 
 def __getattr__(name):
+    if name in {"space_axis_um", "time_axis_ns"}:
+        from . import axes
+
+        return getattr(axes, name)
     if name in {"build_dewarp_maps", "correct_binned_image", "correct_kepler_image"}:
         from . import image
 
