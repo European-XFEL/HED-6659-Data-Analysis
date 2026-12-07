@@ -15,7 +15,6 @@ from math import ceil
 from pathlib import Path
 from time import perf_counter
 
-import cv2
 import h5py
 import numpy as np
 import toml
@@ -32,7 +31,7 @@ from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
 from .scope import read_scope
 from .run_association import DIPOLE_SCALAR_KEYS, dipole_offset_windows
-from .shock import group_shocks, shock_candidates
+from .shock import ShockReference, group_shocks
 from ..utils import ppu_trigger, dipole_trigger, dipole_ppu_open, save_tiff, sample_name
 
 __all__ = ["VISAR"]
@@ -999,18 +998,13 @@ class _VISAR(_StreakCamera):
 
         images = self.image()
         time_axes = self._time_axis()
-        reference = images.sel(trainId=reference_frame).values
-        kepler = self.name.startswith("KEPLER")
-        if kepler:
-            reference = cv2.resize(reference, (1024, 1024))
-
+        reference = ShockReference(
+            images.sel(trainId=reference_frame).values, camera=self.name
+        )
         for trigger, frame in shots.items():
             shot = images.sel(trainId=frame).values
             time = time_axes.sel(trainId=frame).values
-            if kepler:
-                shot = cv2.resize(shot, (1024, 1024))
-                time = np.linspace(time[0], time[-1], 1024)
-            yield trigger, shock_candidates(reference, shot, time)
+            yield trigger, reference.candidates(shot, time)
 
     @_cache(name="Shocks")
     def shocks(self):

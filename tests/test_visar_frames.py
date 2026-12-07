@@ -161,7 +161,7 @@ def test_public_visar_shock_pool_uses_windows_for_each_camera(monkeypatch):
 
     selected = []
     run = Run()
-    for name, ids in zip(names, ([80, 103], [90, 98])):
+    for name, ids in zip(names, ([80, 103, 203], [90, 98])):
         device = visar.VISAR_DEVICES[name]
         run.update((device[key], None) for key in ("arm", "trigger", "ctrl"))
         run[device["detector"]] = recorded_frames(ids)
@@ -178,21 +178,31 @@ def test_public_visar_shock_pool_uses_windows_for_each_camera(monkeypatch):
     def time_axis(camera):
         frames = camera.coords.trainId.values
         return xr.DataArray(
-            np.broadcast_to([0.0, 20.0], (len(frames), 2)),
+            frames[:, None] + [0.0, 20.0],
             dims=("trainId", "x"),
             coords={"trainId": frames},
         )
 
-    monkeypatch.setattr(visar, "dipole_trigger", lambda run: np.array([100]))
+    monkeypatch.setattr(visar, "dipole_trigger", lambda run: np.array([100, 200]))
     monkeypatch.setattr(visar, "ppu_trigger", lambda run: [])
     for camera_cls in (visar._KEPLER, visar._VISAR_1w):
         monkeypatch.setattr(camera_cls, "image", image)
         monkeypatch.setattr(camera_cls, "_time_axis", time_axis)
-    monkeypatch.setattr(
-        visar,
-        "shock_candidates",
-        lambda ref, shot, time: [{103: 9.0, 98: 9.1}[shot[0, 0]]],
-    )
+
+    prepared = []
+
+    def prepare_reference(reference, *, camera):
+        assert reference[0, 0] == {"KEPLER1": 80, "VISAR_1w": 90}[camera]
+        prepared.append(camera)
+
+        def candidates(shot, time):
+            frame = shot[0, 0]
+            np.testing.assert_array_equal(time, [frame, frame + 20])
+            return [{103: 9.0, 98: 9.1, 203: 9.1}[frame]]
+
+        return SimpleNamespace(candidates=candidates)
+
+    monkeypatch.setattr(visar, "ShockReference", prepare_reference)
 
     camera = VISAR(
         run,
@@ -202,9 +212,12 @@ def test_public_visar_shock_pool_uses_windows_for_each_camera(monkeypatch):
         },
     )
 
-    assert camera.shot_frames == {100: 103}
-    np.testing.assert_allclose(camera.shocks().sel(trainId=103), [9.05])
-    assert selected == [[80, 103], [90, 98]]
+    assert camera.shot_frames == {100: 103, 200: 203}
+    shocks = camera.shocks()
+    np.testing.assert_allclose(shocks.sel(trainId=103), [9.05])
+    assert np.isnan(shocks.sel(trainId=203)).all()
+    assert prepared == list(names)
+    assert selected == [[80, 103, 203], [90, 98]]
     selection = json.loads(camera.dataset.attrs["frame_selection"])
     assert selection["method"] == "offset_windows"
     assert selection["matches"] == [
@@ -214,7 +227,14 @@ def test_public_visar_shock_pool_uses_windows_for_each_camera(monkeypatch):
             "offset": 3,
             "candidate_ids": [103],
             "status": "matched",
-        }
+        },
+        {
+            "trigger_id": 200,
+            "recorded_id": 203,
+            "offset": 3,
+            "candidate_ids": [203],
+            "status": "matched",
+        },
     ]
 
 

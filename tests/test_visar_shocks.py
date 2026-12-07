@@ -1,7 +1,11 @@
+import subprocess
+import sys
+
+import cv2
 import numpy as np
 import pytest
 
-from hed_6659.visar.shock import group_shocks, shock_candidates
+from hed_6659.visar import ShockReference, group_shocks, shock_candidates
 
 
 def fringe_images(phase, amplitude):
@@ -43,6 +47,84 @@ def test_stationary_fringes_and_blank_frames():
     reference, _, time = fringe_images(0, 400)
     for frame in (reference, np.zeros_like(reference)):
         assert np.size(shock_candidates(frame, frame, time)) == 0
+
+
+@pytest.mark.parametrize("camera", ["VISAR_1w", "KEPLER1", "KEPLER2"])
+def test_prepared_reference_matches_detector_on_camera_grid(camera):
+    rows, cols = np.ogrid[:100, :200]
+    reference, _, _ = fringe_images(0, 400)
+    prepared = ShockReference(reference, camera=camera)
+    options = {"W": 15, "F": 2, "p_thresh": 1e-4, "ds": 0.15, "regs": 4}
+    expected_times = []
+
+    for onset, delay in [(100, 0), (110, 1.3)]:
+        phase = 0.75 * (cols >= np.where(rows < 50, onset + 40, onset + 60))
+        amplitude = 400 - 200 * (cols >= np.where(rows < 50, onset + 20, onset))
+        _, shot, time = fringe_images(phase, amplitude)
+        time = time + delay + 0.001 * (time - time[0]) ** 2
+
+        if camera.startswith("KEPLER"):
+            expected = shock_candidates(
+                cv2.resize(reference, (1024, 1024), interpolation=cv2.INTER_LINEAR),
+                cv2.resize(shot, (1024, 1024), interpolation=cv2.INTER_LINEAR),
+                np.linspace(time[0], time[-1], 1024),
+                **options,
+            )
+        else:
+            expected = shock_candidates(reference, shot, time, **options)
+
+        assert expected.size
+        expected_times.append(expected[0])
+        np.testing.assert_array_equal(
+            prepared.candidates(shot, time, **options), expected
+        )
+        np.testing.assert_array_equal(
+            shock_candidates(reference, shot, time, camera=camera, **options),
+            expected,
+        )
+
+    assert expected_times[0] < expected_times[1]
+
+
+def test_kepler_rejects_misaligned_shot_or_invalid_time_before_resampling():
+    cols = np.arange(200)
+    reference, shot, time = fringe_images(0.75 * (cols >= 140), 400)
+    prepared = ShockReference(reference, camera="KEPLER1")
+    assert prepared.candidates(shot, time).size
+    time_with_nan = time.copy()
+    time_with_nan[100] = np.nan
+    time_with_duplicate = time.copy()
+    time_with_duplicate[100] = time[99]
+
+    for invalid_shot, invalid_time in [
+        (shot[:-1], time),
+        (shot, time[:-1]),
+        (shot, time_with_nan),
+        (shot, time_with_duplicate),
+    ]:
+        assert prepared.candidates(invalid_shot, invalid_time).size == 0
+        candidates = shock_candidates(
+            reference, invalid_shot, invalid_time, camera="KEPLER1"
+        )
+        assert candidates.size == 0
+
+
+@pytest.mark.parametrize("camera", ["SOP", "KEPLER3"])
+def test_unsupported_shock_camera(camera):
+    reference, shot, time = fringe_images(0, 400)
+    with pytest.raises(ValueError):
+        ShockReference(reference, camera=camera)
+    with pytest.raises(ValueError):
+        shock_candidates(reference, shot, time, camera=camera)
+
+
+def test_shock_api_imports_without_extra_data():
+    script = """
+import sys
+sys.modules["extra_data"] = None
+from hed_6659.visar import ShockReference, group_shocks, shock_candidates
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_complete_linkage_discards_singletons_and_orders_means_by_time():

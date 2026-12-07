@@ -6,18 +6,25 @@ __all__ = [
     "VISAR",
     "VISAR_DEVICES",
     "OffsetWindow",
+    "ShockReference",
     "associate_run",
     "build_dewarp_maps",
     "correct_binned_image",
     "correct_kepler_image",
+    "group_shocks",
     "match_train_ids",
     "save_visar_run",
+    "shock_candidates",
     "space_axis_um",
     "time_axis_ns",
 ]
 
 
 def __getattr__(name):
+    if name in {"ShockReference", "group_shocks", "shock_candidates"}:
+        from . import shock
+
+        return getattr(shock, name)
     if name in {"space_axis_um", "time_axis_ns"}:
         from . import axes
 
