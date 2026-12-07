@@ -9,7 +9,7 @@ import logging
 from bisect import bisect_left
 from dataclasses import asdict
 from collections import Counter
-from functools import cache, cached_property, wraps
+from functools import cached_property, wraps
 from inspect import getmembers, ismethod
 from math import ceil
 from pathlib import Path
@@ -23,11 +23,11 @@ import xarray as xr
 #from extra.components import XrayPulses
 from extra_data import KeyData, by_id, open_run
 from extra_data.exceptions import PropertyNameError, SourceNameError
-from scipy.interpolate import griddata
 from scipy.ndimage import zoom
 
 from .association import TrainIdMatch, _ordered_windows, match_train_ids
 from .devices import VISAR_DEVICES
+from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
 from .scope import read_scope
 from .run_association import DIPOLE_SCALAR_KEYS, dipole_offset_windows
@@ -38,20 +38,6 @@ __all__ = ["VISAR"]
 
 
 log = logging.getLogger(__name__)
-
-
-def remap(image, source, target):
-    return cv2.remap(
-        image, source, target, cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT
-    )
-
-
-def resize(image, row_factor=2, column_factor=2):
-    return cv2.resize(
-        image,
-        (image.shape[0] * row_factor, image.shape[1] * column_factor),
-        interpolation=cv2.INTER_CUBIC,
-    )
 
 
 def format_train_ids(data):
@@ -390,29 +376,24 @@ class CalibrationData:
         # Pad with leading 0 because there is no intercept for the time axis
         return np.poly1d(np.array([0, *constants])[::-1])
 
-    @cache
-    def map(self) -> tuple[np.ndarray, np.ndarray]:
-        """Return input and output transformation maps"""
+    @cached_property
+    def _dewarp_maps(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Load the selected sweep's source column and row maps once per camera."""
         try:
             tr_map_file = self["transformationMaps"][f"{self.visar.sweep_time()}ns"]
         except KeyError:
             return None  # no maps for this detector
 
         file_path = Path(self["dirTransformationMaps"]) / tr_map_file
-        coords = np.loadtxt(file_path, delimiter=",")
-        target = coords[..., 2:]
-        source = coords[..., :2]
+        control_points = np.loadtxt(file_path, delimiter=",")
+        return build_dewarp_maps(control_points, self.visar.detector.entry_shape)
 
-        y, x = self.visar.detector.entry_shape
-        grid_1, grid_2 = np.mgrid[:y, :x]
-        grid_z = griddata(target, source, (grid_1, grid_2), method="linear")
-        map_1 = grid_z[..., 1].astype(np.float32)
-        map_2 = grid_z[..., 0].astype(np.float32)
+    def map(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """Return the dewarp maps for this camera and sweep."""
+        return self._dewarp_maps
 
-        return map_1, map_2
-
-    @cache
-    def dataset(self):
+    @cached_property
+    def _dataset(self):
         data = xr.Dataset(
             data_vars={
                 "dx": xr.DataArray(self.dx, attrs={"units": "um"}),
@@ -423,10 +404,14 @@ class CalibrationData:
                 ),
             }
         )
-        if self.map() is not None:
-            data["Dewarp source"] = (["dim_0", "dim_1"], self.map()[0])
-            data["Dewarp target"] = (["dim_0", "dim_1"], self.map()[1])
+        maps = self.map()
+        if maps is not None:
+            data["Dewarp source"] = (["dim_0", "dim_1"], maps[0])
+            data["Dewarp target"] = (["dim_0", "dim_1"], maps[1])
         return data
+
+    def dataset(self):
+        return self._dataset
 
     def to_h5(self, file_path, group):
         self.dataset().to_netcdf(
@@ -680,18 +665,12 @@ class _StreakCamera(SaveFriend):
 
     @_cache(name="image")
     def image(self):
-        """Get corrected images
-
-        Returns corrected data for the trains with PPU opened. If *reference*
-        is True, returns the first frame with PPU closed instead.
-        """
-        data = self.detector.ndarray()
-        # SOP and 1w VISAR is 2x2 binned
-        # need to upscale it full size to use the time calibration
-        data = np.array([resize(frame) for frame in data])
-        data = np.rot90(data, 1, axes=(1, 2))
-        data = np.array([np.flipud(frame) for frame in data])
+        """Return the corrected shot and reference images at their recorded train IDs."""
+        data = self._correct_image(self.detector.ndarray())
         return xr.DataArray(data, dims=["trainId", "dim_0", "dim_1"])
+
+    def _correct_image(self, image):
+        return correct_binned_image(image)
 
     @_cache(name="Time axis")
     def _time_axis(self):
@@ -1061,15 +1040,11 @@ class _KEPLER(_VISAR):
         st = self.SWEEP_SPEED[int(ss)]
         return xr.DataArray(st, attrs={"units": "ns"})
 
-    @_cache(name="image")
-    def image(self):
-        data = self.detector.ndarray()
-        data = np.rot90(data, 1, axes=(1, 2))
+    def _correct_image(self, image):
         maps = self.cal.map()
         if maps is None:
             raise ValueError(f"No dewarping map for {self.name} at {self.sweep_time()} ns")
-        data = np.array([np.fliplr(remap(frame, *maps)) for frame in data])
-        return xr.DataArray(data, dims=["trainId", "dim_0", "dim_1"])
+        return correct_kepler_image(image, *maps)
 
 
 class _VISAR_1w(_VISAR):

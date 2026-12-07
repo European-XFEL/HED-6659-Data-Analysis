@@ -7,12 +7,19 @@ __all__ = [
     "VISAR_DEVICES",
     "OffsetWindow",
     "associate_run",
+    "build_dewarp_maps",
+    "correct_binned_image",
+    "correct_kepler_image",
     "match_train_ids",
     "save_visar_run",
 ]
 
 
 def __getattr__(name):
+    if name in {"build_dewarp_maps", "correct_binned_image", "correct_kepler_image"}:
+        from . import image
+
+        return getattr(image, name)
     if name == "associate_run":
         from .run_association import associate_run
 
