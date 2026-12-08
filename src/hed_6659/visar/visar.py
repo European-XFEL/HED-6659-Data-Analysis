@@ -536,6 +536,35 @@ class _StreakCamera(SaveFriend):
             dipole=self.dipole.dataset.load().copy(deep=False),
         )
 
+    def frame_data(self) -> xr.Dataset:
+        """Return corrected images and calibrated axes for the selected frames.
+
+        The ``trainId`` coordinate contains recorded camera tags. The ``type``
+        coordinate distinguishes shot and reference frames, and the
+        ``frame_selection`` attribute records how shots were selected and
+        which physical triggers were matched when available.
+        ``time_axis`` and ``space_axis`` are per-frame coordinates on the
+        image's column and row dimensions, respectively.
+
+        With no selected frames, return the empty coordinates and selection
+        diagnostics without reading the detector or calibrating a sweep.
+        """
+        if not self.coords.trainId.size:
+            return self.coords.assign_attrs(self.dataset.attrs)
+
+        return xr.Dataset(
+            {"image": self.image()},
+            coords={
+                "time_axis": self._time_axis().rename(Time="dim_1").assign_attrs(
+                    long_name="Time axis"
+                ),
+                "space_axis": self._space_axis().rename(Space="dim_0").assign_attrs(
+                    long_name="Space axis"
+                ),
+            },
+            attrs=self.dataset.attrs,
+        )
+
     def _data(self, kd: KeyData) -> xr.DataArray:
         data = kd.xarray()
         data.attrs["units"] = kd.units

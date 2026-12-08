@@ -161,6 +161,8 @@ def test_analyze_loads_the_complete_result(make_camera, monkeypatch, tmp_path):
 def test_analyze_preserves_diagnostics_for_an_empty_selection(make_camera, tmp_path):
     camera = make_camera([])
     result = camera.analyze()
+    xr.testing.assert_identical(camera.frame_data(), result.data)
+    camera.detector.ndarray.assert_not_called()
 
     for data in (result.data, result.dipole):
         assert data.sizes["trainId"] == 0
@@ -175,6 +177,29 @@ def test_analyze_preserves_diagnostics_for_an_empty_selection(make_camera, tmp_p
     path = tmp_path / "empty.h5"
     write_visar_h5(result, path)
     assert_written_result(path, result)
+
+
+def test_frame_data_reads_axes_without_scope(make_camera, monkeypatch):
+    camera = make_camera([OffsetWindow(3, 3)])
+    scope = Mock(side_effect=AssertionError("frame_data should not read the scope"))
+    monkeypatch.setattr(visar, "read_scope", scope)
+
+    frames = camera.frame_data()
+    xr.testing.assert_identical(camera.frame_data(), frames)
+    camera.detector.ndarray.assert_called_once_with()
+    scope.assert_not_called()
+    assert set(frames.data_vars) == {"image"}
+    assert frames.trainId.values.tolist() == [80, 103]
+    assert frames.type.values.tolist() == ["reference", "shot"]
+    assert json.loads(frames.attrs["frame_selection"])["shot_frames"] == [[100, 103]]
+    np.testing.assert_array_equal(frames.image, np.full((2, 4, 6), 14))
+    shot = frames.image.sel(trainId=103)
+    assert shot.time_axis.dims == ("dim_1",)
+    assert shot.space_axis.dims == ("dim_0",)
+    np.testing.assert_allclose(shot.time_axis, np.arange(6) - 1)
+    np.testing.assert_allclose(shot.space_axis, [-3, -1, 1, 3])
+    assert shot.time_axis.attrs["units"] == "ns"
+    assert shot.space_axis.attrs["units"] == "um"
 
 
 @pytest.mark.parametrize("make_camera", ["VISAR_2w"], indirect=True)
