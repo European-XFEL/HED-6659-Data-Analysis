@@ -114,7 +114,7 @@ def _profile_cell(dipole, wavelength_nm, channel, train_id_offset):
 
 
 @Group(tags=["Laser", "DiPOLE"])
-class DiPOLEGroup:
+class DiPOLE:
     """Compute standalone DiPOLE measurements from a DAMNIT raw run.
 
     `dipole_windows` configures train ID matching for `dipole_energy`,

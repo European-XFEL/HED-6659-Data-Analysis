@@ -3,7 +3,7 @@
 DAMNIT supplies the damnit_ctx module when it loads the proposal context.
 """
 
-from .dipole import DiPOLEGroup
-from .visar import VISARGroup
+from .dipole import DiPOLE
+from .visar import VISAR
 
-__all__ = ["DiPOLEGroup", "VISARGroup"]
+__all__ = ["VISAR", "DiPOLE"]

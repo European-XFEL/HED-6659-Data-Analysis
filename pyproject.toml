@@ -29,6 +29,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+damnit = [
+    "damnit>=0.4.1",
+    "xmarks>=0.2.0",
+]
 dev = [
     "isort",
     "pytest",

@@ -10,6 +10,7 @@ import xarray as xr
 damnit_context = pytest.importorskip("damnit.context")
 if not hasattr(damnit_context, "Group"):
     pytest.skip("DAMNIT with Group support is required", allow_module_level=True)
+xmarks = pytest.importorskip("xmarks")
 
 from hed_6659.damnit import dipole as dipole_group
 from hed_6659.damnit import visar as visar_group
@@ -28,6 +29,11 @@ def _values(results, name):
     return results.cells[name].data
 
 
+def _marks(image):
+    observed = xmarks.get_annotations(image, validate_coords=True)
+    return {mark["id"]: mark for mark in observed["annotations"]}
+
+
 class _CameraRun:
     def __init__(self, number, *camera_names):
         self.number = number
@@ -40,25 +46,28 @@ class _CameraRun:
 
 
 class _Camera:
-    def __init__(self, run, name, offset):
-        size = 3
+    def __init__(self, run, name, offset, *, single=False, shutter_only=False):
         reference = 90
-        trigger_ids = [100, 120]
+        trigger_ids = [100] if single else [100, 120]
         shot_ids = [trigger + offset for trigger in trigger_ids]
         frame_ids = np.array([reference, *shot_ids], dtype=np.uint64)
+        size = frame_ids.size
         matches = [
             TrainIdMatch(trigger, (frame,), "matched", frame, offset)
             for trigger, frame in zip(trigger_ids, shot_ids)
         ]
         matches.insert(1, TrainIdMatch(110, (), "missing"))
         selection = {
-            "method": "offset_windows",
+            "method": "shutter" if shutter_only else "offset_windows",
             "windows": [],
-            "matches": [asdict(match) for match in matches],
-            "shot_frames": list(zip(trigger_ids, shot_ids)),
+            "matches": [] if shutter_only else [asdict(match) for match in matches],
+            "shot_frames": list(
+                zip(shot_ids if shutter_only else trigger_ids, shot_ids)
+            ),
         }
         self.name = name
-        self.shot_frames = dict(zip(trigger_ids, shot_ids))
+        self.shot_frames = dict(selection["shot_frames"])
+        self.dipole = self
         self.dataset = xr.Dataset(
             data_vars={
                 "image": (
@@ -68,10 +77,10 @@ class _Camera:
             },
             coords={
                 "trainId": frame_ids,
-                "type": ("trainId", ["reference", "shot", "shot"]),
+                "type": ("trainId", ["reference"] + ["shot"] * len(shot_ids)),
                 "time_axis": (
                     ("trainId", "dim_1"),
-                    [[0.0, 1.0, 2.0], [1.0, 2.0, 3.0], [2.0, 3.0, 4.0]],
+                    [[0.0, 1.0, 2.0], [1.0, 3.0, 5.0], [2.0, 3.0, 4.0]][:size],
                     {"units": "ns"},
                 ),
                 "space_axis": (
@@ -88,7 +97,7 @@ class _Camera:
 
     def _per_frame(self, values, units):
         return xr.DataArray(
-            values,
+            values[: self.dataset.sizes["trainId"]],
             dims="trainId",
             coords=self.dataset.trainId.coords,
             attrs={"units": units},
@@ -101,12 +110,23 @@ class _Camera:
     def sweep_delay(self):
         return self._per_frame([2.0, 3.0, 4.0], "ns")
 
+    def fel_delay(self):
+        return self._per_frame([0.0, 4.0, 3.0], "ns")
+
+    def energy(self):
+        return self._per_frame([np.nan, 33.25, np.nan], "J")
+
+    def delay(self):
+        return self._per_frame([0.0, -8.25, np.nan], "ns")
+
     def sensitivity(self):
         return self._per_frame([2.0, 2.0, 2.0], "km/s")
 
     def shocks(self):
         return xr.DataArray(
-            [[np.nan, np.nan], [3.5, 5.0], [np.nan, np.nan]],
+            [[np.nan, np.nan], [3.5, 5.0], [np.nan, np.nan]][
+                : self.dataset.sizes["trainId"]
+            ],
             dims=("trainId", "Shock time"),
             coords=self.dataset.trainId.coords,
             attrs={"units": "ns"},
@@ -125,16 +145,16 @@ def test_visar_context_separates_instances_and_keeps_native_frame_ids(
         assert camera_windows == {name: [OffsetWindow(offset, offset)]}
         return _Camera(run, name, offset)
 
-    monkeypatch.setattr(visar_group, "VISAR", build_camera)
+    monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context("""
-from hed_6659.damnit import VISARGroup
+from hed_6659.damnit import VISAR
 from hed_6659.visar import OffsetWindow
 
-first = VISARGroup(
+first = VISAR(
     camera="KEPLER1", calibration_file="KEPLER1.toml",
     camera_windows={"KEPLER1": [OffsetWindow(3, 3)]},
 )
-second = VISARGroup(
+second = VISAR(
     camera="VISAR_1w", calibration_file="VISAR_1w.toml",
     camera_windows={"VISAR_1w": [OffsetWindow(-2, -2)]},
 )
@@ -157,12 +177,31 @@ second = VISARGroup(
     assert not results.errors
     assert built == {(1, "KEPLER1"): 1, (1, "VISAR_1w"): 1}
     shot = _values(results, "first.shot")
-    assert shot.trainId.values.tolist() == [103, 123]
-    assert shot.trigger_train_id.values.tolist() == [100, 120]
-    assert shot.train_id_offset.values.tolist() == [3, 3]
-    assert shot.image.time_axis.attrs["units"] == "ns"
-    assert shot.image.space_axis.attrs["units"] == "um"
-    assert _values(results, "second.shot").trainId.values.tolist() == [98, 118]
+    assert set(shot.data_vars) == {"shot_103", "shot_123"}
+    first = shot.shot_103
+    assert first.attrs["recorded_train_id"] == 103
+    assert first.attrs["trigger_train_id"] == 100
+    assert first.attrs["train_id_offset"] == 3
+    assert first.Time_103.attrs["units"] == "ns"
+    assert first.Space_103.attrs["units"] == "um"
+    np.testing.assert_array_equal(first.Time_103, [1.0, 3.0, 5.0])
+    np.testing.assert_array_equal(shot.shot_123.Time_123, [2.0, 3.0, 4.0])
+    second = _values(results, "second.shot")
+    assert set(second.data_vars) == {"shot_98", "shot_118"}
+    assert second.shot_98.attrs["train_id_offset"] == -2
+    marks = _marks(first)
+    assert (marks["fel"]["coord"], marks["fel"]["value"]) == ("Time_103", 4.0)
+    assert (marks["breakout"]["coord"], marks["breakout"]["value"]) == ("Time_103", 3.5)
+    assert marks["breakout_delta"]["label"] == "Δt (breakout − FEL) -0.500 ns"
+    assert marks["dipole_energy"]["label"] == "DiPOLE energy 33.25 J"
+    assert marks["dipole_delay"]["label"] == "DiPOLE delay -8.25 ns"
+    assert marks["sweep_delay"]["label"] == "Sweep delay 3 ns"
+    other_marks = _marks(shot.shot_123)
+    assert set(other_marks) == {"fel", "sweep_delay"}
+    assert (other_marks["fel"]["coord"], other_marks["fel"]["value"]) == (
+        "Time_123",
+        3.0,
+    )
     assert _values(results, "first.reference").trainId.values.tolist() == [90]
     assert _values(results, "first.sweep_time").item() == 20
     np.testing.assert_allclose(_values(results, "first.sweep_delay"), [2.0, 3.0, 4.0])
@@ -179,33 +218,85 @@ second = VISARGroup(
     with xr.open_dataset(
         fragment, group="first.shot", engine="h5netcdf", decode_timedelta=False
     ) as stored:
-        xr.testing.assert_equal(stored, shot)
-        assert stored.image.time_axis.dims == ("trainId", "dim_1")
-        assert stored.image.space_axis.dims == ("trainId", "dim_0")
+        assert stored.attrs["frame_selection"] == shot.attrs["frame_selection"]
+        xr.testing.assert_identical(stored.shot_103, first)
+        xr.testing.assert_identical(stored.shot_123, shot.shot_123)
+        assert _marks(stored.shot_103) == marks
+        assert _marks(stored.shot_123) == other_marks
+    with h5py.File(fragment) as stored:
+        assert ".preview/first.shot" not in stored
     with xr.open_dataarray(
-        fragment, group=".preview/first.shot", engine="h5netcdf"
-    ) as preview:
-        assert preview.dims == ("Space", "Time")
-        assert preview.Time.attrs["units"] == "ns"
-        assert preview.Space.attrs["units"] == "um"
-        np.testing.assert_array_equal(preview.Time, [1.0, 2.0, 3.0])
+        fragment, group=".preview/first.reference", engine="h5netcdf"
+    ) as reference:
+        assert reference.dims == ("Space", "Time")
+        np.testing.assert_array_equal(reference.Time, [0.0, 1.0, 2.0])
 
     filtered = ctx.filter(variables=["first.shot"])
     later = filtered.execute(_CameraRun(2, "KEPLER1"), 2, 6659, {})
     assert not later.errors
     assert built == {(1, "KEPLER1"): 1, (1, "VISAR_1w"): 1, (2, "KEPLER1"): 1}
-    assert _values(later, "first.shot").image.values[0, 0, 0] == 8
+    assert _values(later, "first.shot").shot_103.values[0, 0] == 8
+
+
+@pytest.mark.parametrize("camera, shutter_only", [("KEPLER1", False), ("SOP", True)])
+def test_visar_context_saves_single_shot_as_dataarray(
+    camera, shutter_only, monkeypatch, tmp_path
+):
+    def build_camera(run, name, config_file, *, camera_windows, dipole_windows):
+        image_camera = _Camera(run, name, 3, single=True, shutter_only=shutter_only)
+        if shutter_only:
+            image_camera.dataset.time_axis.values[1, :] = np.nan
+            image_camera.shocks = lambda: pytest.fail("SOP has no shock detection")
+        return image_camera
+
+    monkeypatch.setattr(visar_group, "build_visar", build_camera)
+    ctx = _context(f"""
+from hed_6659.damnit import VISAR
+
+camera = VISAR(camera={camera!r}, calibration_file="unused.toml")
+""")
+    results = ctx.execute(_CameraRun(1, camera), 1, 6659, {})
+    assert not results.errors
+    shot = _values(results, "camera.shot")
+    assert isinstance(shot, xr.DataArray)
+    assert shot.trainId.item() == 103
+    np.testing.assert_array_equal(shot.values, [[7, 8, 9], [10, 11, 12]])
+    marks = _marks(shot)
+    if shutter_only:
+        assert shot.dims == ("Space", "camera_column")
+        assert shot.camera_column.attrs["units"] == "pixel"
+        assert "trigger_train_id" not in shot.coords
+        assert "train_id_offset" not in shot.coords
+        assert set(marks) == {"dipole_energy", "dipole_delay", "sweep_delay"}
+    else:
+        assert shot.dims == ("Space", "Time")
+        assert shot.trigger_train_id.item() == 100
+        assert shot.train_id_offset.item() == 3
+        assert (marks["fel"]["coord"], marks["fel"]["value"]) == ("Time", 4.0)
+        assert (marks["breakout"]["coord"], marks["breakout"]["value"]) == (
+            "Time",
+            3.5,
+        )
+
+    fragment = results.save(tmp_path, 6659, 1)
+    with xr.open_dataarray(
+        fragment, group="camera.shot", engine="h5netcdf", decode_timedelta=False
+    ) as stored:
+        xr.testing.assert_identical(stored, shot)
+        assert _marks(stored) == marks
+    with h5py.File(fragment) as stored:
+        assert ".preview/camera.shot" not in stored
 
 
 def test_visar_context_skips_an_absent_camera(monkeypatch, tmp_path):
     def build_camera(*args, **kwargs):
         pytest.fail("A run without the detector should not build its VISAR analysis")
 
-    monkeypatch.setattr(visar_group, "VISAR", build_camera)
+    monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context("""
-from hed_6659.damnit import VISARGroup
+from hed_6659.damnit import VISAR
 
-camera = VISARGroup(camera="SOP", calibration_file="unused.toml")
+camera = VISAR(camera="SOP", calibration_file="unused.toml")
 """)
     results = ctx.execute(_CameraRun(1), 1, 6659, {})
     assert set(results.cells) == {"start_time"}
@@ -286,10 +377,10 @@ def laser_context(monkeypatch):
 
     monkeypatch.setattr(dipole_group, "DIPOLE", build_laser)
     context = _context("""
-from hed_6659.damnit import DiPOLEGroup
+from hed_6659.damnit import DiPOLE
 from hed_6659.visar import OffsetWindow
 
-laser = DiPOLEGroup(
+laser = DiPOLE(
     dipole_windows={"dipole_energy": [OffsetWindow(-1, -1)]},
     profile_515_channel=2, profile_515_train_id_offset=OffsetWindow(1, 2),
     profile_1030_channel=8, profile_1030_train_id_offset=1,

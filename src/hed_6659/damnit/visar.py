@@ -12,24 +12,23 @@ import xarray as xr
 from damnit_ctx import Cell, Group, Variable
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
-from hed_6659.visar import VISAR, VISAR_DEVICES, OffsetWindow
+from hed_6659.visar import VISAR as build_visar
+from hed_6659.visar import VISAR_DEVICES, OffsetWindow
 
 
-def _frame_preview(frame):
-    # DAMNIT stores the preview separately, so limit it to a display-sized image.
-    image = frame.image.values
-    step_y, step_x = ((size + 511) // 512 for size in image.shape)
+def _frame_image(frame, *, steps=(1, 1), suffix=""):
     axes = {}
-    for axis, pixel_axis, size, step in (
-        ("Space", "camera_row", image.shape[0], step_y),
-        ("Time", "camera_column", image.shape[1], step_x),
+    for axis, pixel_axis, size, step in zip(
+        ("Space", "Time"), ("camera_row", "camera_column"), frame.image.shape, steps
     ):
         calibrated = frame[f"{axis.lower()}_axis"]
         if np.isfinite(calibrated.values).all():
-            axes[axis] = xr.Variable(axis, calibrated.values[::step], calibrated.attrs)
+            dim = axis + suffix
+            axes[dim] = xr.Variable(dim, calibrated.values[::step], calibrated.attrs)
         else:
-            axes[pixel_axis] = xr.Variable(
-                pixel_axis,
+            dim = pixel_axis + suffix
+            axes[dim] = xr.Variable(
+                dim,
                 np.arange(0, size, step),
                 {
                     "units": "pixel",
@@ -37,31 +36,103 @@ def _frame_preview(frame):
                 },
             )
     return xr.DataArray(
-        image[::step_y, ::step_x], dims=tuple(axes), coords=axes, name="Intensity"
+        frame.image.data[:: steps[0], :: steps[1]],
+        dims=tuple(axes),
+        coords=axes,
+        attrs=frame.image.attrs,
+        name="Intensity",
     )
 
 
-def _frame_cell(frames, kind):
-    selected = frames.isel(trainId=frames.type == kind)
-    if not selected.sizes["trainId"]:
-        return None
-
-    selection = json.loads(selected.attrs["frame_selection"])
-    if kind == "shot" and selection["method"] in {"ordered_frames", "offset_windows"}:
+def _with_trigger_ids(shots):
+    selection = json.loads(shots.attrs["frame_selection"])
+    if selection["method"] in {"ordered_frames", "offset_windows"}:
         triggers_by_frame = {
             frame: trigger for trigger, frame in selection["shot_frames"]
         }
-        recorded_ids = selected.trainId.values.tolist()
+        recorded_ids = shots.trainId.values.tolist()
         trigger_ids = [triggers_by_frame[frame] for frame in recorded_ids]
-        selected = selected.assign_coords(
+        shots = shots.assign_coords(
             trigger_train_id=("trainId", np.asarray(trigger_ids, dtype=np.uint64)),
             train_id_offset=(
                 "trainId",
                 [frame - trigger for frame, trigger in zip(recorded_ids, trigger_ids)],
             ),
         )
+    return shots
 
-    return Cell(selected, preview=_frame_preview(selected.isel(trainId=0)))
+
+def _annotate_shot(image, quantities):
+    from xmarks import annotate
+
+    y, x = image.dims
+    marks = annotate(image)
+    fel = quantities.fel.item()
+    breakout = quantities.breakout.item()
+    text = []
+    if image[x].attrs["units"] == "ns":
+        if np.isfinite(fel):
+            marks.rule(
+                x,
+                fel,
+                id="fel",
+                label=f"FEL {fel:.3f} ns",
+                stroke_color="#E76AFF",
+                stroke_width=2,
+            )
+        if np.isfinite(breakout):
+            marks.rule(
+                x,
+                breakout,
+                id="breakout",
+                label=f"Breakout {breakout:.3f} ns",
+                stroke_color="#FFEA4D",
+                stroke_dash="dashdot",
+                stroke_width=2,
+            )
+            if np.isfinite(fel):
+                text.append(
+                    ("breakout_delta", f"Δt (breakout − FEL) {breakout - fel:+.3f} ns")
+                )
+
+    for name, title, default_unit in (
+        ("dipole_energy", "DiPOLE energy", "J"),
+        ("dipole_delay", "DiPOLE delay", "ns"),
+        ("sweep_delay", "Sweep delay", "ns"),
+    ):
+        quantity = quantities[name]
+        value = quantity.item()
+        if np.isfinite(value):
+            unit = quantity.attrs.get("units") or default_unit
+            text.append((name, f"{title} {value:.6g} {unit}"))
+
+    corner = (image[x].min().item(), image[y].min().item())
+    for line, (name, label) in enumerate(text):
+        marks.text(
+            (x, y),
+            corner,
+            label,
+            id=name,
+            label_style={"color": "#FFFFFF", "offset": [8, 8 + 16 * line]},
+        )
+
+
+def _shot_image(frame, quantities, *, separate_axes=False):
+    recorded_id = frame.trainId.item()
+    image = _frame_image(frame, suffix=f"_{recorded_id}" if separate_axes else "")
+    if separate_axes:
+        # Scalar coordinates would conflict when xarray combines the shots.
+        for name in ("trigger_train_id", "train_id_offset"):
+            if name in frame.coords:
+                image.attrs[name] = frame[name].item()
+    else:
+        image.attrs.update(frame.attrs)
+        image = image.assign_coords(
+            {name: coord for name, coord in frame.coords.items() if not coord.dims}
+        )
+    image.attrs["recorded_train_id"] = recorded_id
+    _annotate_shot(image, quantities)
+    return image
 
 
 def _quantity_cell(values):
@@ -74,13 +145,13 @@ def _quantity_cell(values):
 
 
 @Group(tags=("VISAR",))
-class VISARGroup:
+class VISAR:
     """One streak camera with an explicit calibration TOML and optional offsets.
 
     Offset mappings are passed through to :func:`hed_6659.visar.VISAR`. The
-    ``trainId`` coordinate on stored arrays contains the recorded camera ID.
-    For shots linked to a physical trigger, ``train_id_offset`` is the
-    recorded camera ID minus ``trigger_train_id``.
+    recorded train ID identifies each camera frame. For shots linked to a
+    physical trigger, ``train_id_offset`` is the recorded ID minus
+    ``trigger_train_id``.
     """
 
     camera: str
@@ -101,7 +172,7 @@ class VISARGroup:
             run[detector]
         except (SourceNameError, PropertyNameError):
             return None
-        return VISAR(
+        return build_visar(
             run,
             self.camera,
             config_file=self.calibration_file,
@@ -120,14 +191,62 @@ class VISARGroup:
         return Cell(data, summary_value=json.loads(data)["method"].replace("_", " "))
 
     @Variable(title="Shot")
-    def shot(self, run, frames: "self#frames"):
-        """Corrected shot frames with calibrated time and space axes."""
-        return _frame_cell(frames, "shot")
+    def shot(self, run, frames: "self#frames", analysis: "self#analysis"):
+        """Return full-resolution annotated images with calibrated axes.
+
+        A single shot is a DataArray. For multiple shots, the Dataset holds one
+        annotated image per recorded ID so each keeps its own axes and marks.
+        """
+        shots = frames.isel(trainId=frames.type == "shot")
+        count = shots.sizes["trainId"]
+        if not count:
+            return None
+        shots = _with_trigger_ids(shots)
+        measured = {
+            "fel": analysis.fel_delay(),
+            "dipole_energy": analysis.dipole.energy(),
+            "dipole_delay": analysis.dipole.delay(),
+            "sweep_delay": analysis.sweep_delay(),
+        }
+        breakout = self._shot_shocks(analysis)
+        if breakout is not None:
+            measured["breakout"] = breakout.isel({"Shock time": 0}, drop=True)
+        shot_ids = shots.trainId.values
+        quantities = xr.Dataset(
+            {
+                name: values.reset_coords(drop=True).reindex(trainId=shot_ids)
+                for name, values in measured.items()
+            }
+        )
+        if breakout is None:
+            quantities["breakout"] = np.nan
+
+        if count == 1:
+            return _shot_image(shots.isel(trainId=0), quantities.isel(trainId=0))
+        # An explicit DAMNIT preview would mask the Dataset's shot selector in tinmad.
+        return Cell(
+            xr.Dataset(
+                {
+                    f"shot_{train_id}": _shot_image(
+                        shots.sel(trainId=train_id),
+                        quantities.sel(trainId=train_id),
+                        separate_axes=True,
+                    )
+                    for train_id in shot_ids
+                },
+                attrs=shots.attrs,
+            ),
+            summary_value=f"{count} shots",
+        )
 
     @Variable(title="Reference")
     def reference(self, run, frames: "self#frames"):
         """Corrected reference with calibrated time and space axes."""
-        return _frame_cell(frames, "reference")
+        references = frames.isel(trainId=frames.type == "reference")
+        if references.sizes["trainId"]:
+            frame = references.isel(trainId=0)
+            steps = tuple((size + 511) // 512 for size in frame.image.shape)
+            return Cell(references, preview=_frame_image(frame, steps=steps))
 
     @Variable(title="Sweep time")
     def sweep_time(self, run, analysis: "self#analysis"):
