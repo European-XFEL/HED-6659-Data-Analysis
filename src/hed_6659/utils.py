@@ -72,54 +72,30 @@ def dipole_ppu_open(run: DataCollection):
         )
 
 
-def _sample_records(run, source, key, train_id):
+@cache
+def sample_name(run, train_id=None):
+    """Return the recorded name for a train, or sorted unique names for a run.
+
+    Proposal 6659 uses the sample mover. Other proposals use the position list.
+    Pass the physical trigger train ID when labelling a laser shot.
+    """
+    if run.is_single_run and run.run_metadata().get("proposalNumber") == 6659:
+        source, key = "COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"
+    else:
+        source, key = "HED_PLAYGROUND/MDL/SamplePositionList_2", "actualSampleName"
+
     try:
         samples = run[source, key]
     except (SourceNameError, PropertyNameError):
-        return None
+        return "-"
 
     if train_id is None:
-        return dict(zip(samples.train_id_coordinates(), samples.ndarray(), strict=True))
+        return sorted(set(samples.ndarray()))
     if train_id not in samples.train_ids:
-        return {}
+        return "-"
 
     recorded = samples[by_id[[train_id]]].ndarray()
-    return {train_id: recorded[0]} if recorded.size else {}
-
-
-def _known_sample(name):
-    return name is not None and name.strip().upper() not in {"", "UNKNOWN", "-"}
-
-
-@cache
-def sample_name(run, train_id=None):
-    """Return the position-list name for a train, or sorted unique names for a run.
-
-    On proposal 6659 the sample mover fills missing or unknown names on the
-    same train. Pass the physical trigger train ID when labelling a laser shot.
-    """
-    names = _sample_records(
-        run, "HED_PLAYGROUND/MDL/SamplePositionList_2", "actualSampleName", train_id
-    )
-    if train_id is not None and names and _known_sample(names[train_id]):
-        return names[train_id]
-
-    if run.is_single_run and run.run_metadata().get("proposalNumber") == 6659:
-        mover_names = _sample_records(
-            run, "COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName", train_id
-        )
-        if mover_names is not None:
-            if names is None:
-                names = {}
-            for tid, name in mover_names.items():
-                if _known_sample(name) and not _known_sample(names.get(tid)):
-                    names[tid] = name
-
-    if names is None:
-        return "-"
-    if train_id is None:
-        return sorted(set(names.values()))
-    return names.get(train_id, "-")
+    return recorded[0] if recorded.size else "-"
 
 
 def save_tiff(array, output):

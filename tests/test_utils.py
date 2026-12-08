@@ -52,13 +52,22 @@ def test_sample_name_uses_the_actual_name_on_the_selected_train(sample_run):
         assert sample_name(run, 104) == "-"
 
 
-@pytest.mark.parametrize("recorded", [False, True])
-def test_sample_name_without_the_actual_name_property(sample_run, recorded):
-    properties = {SAMPLE_MOVER: {"sampleName": [b"legacy"] * 3}}
-    if recorded:
-        properties[SAMPLE_POSITION_LIST] = {"sampleName": [b"requested"] * 3}
+@pytest.mark.parametrize("source_present", [False, True], ids=["no-source", "no-key"])
+@pytest.mark.parametrize(
+    ("proposal", "source", "other_source", "other_key"),
+    [
+        pytest.param(6659, SAMPLE_MOVER, SAMPLE_POSITION_LIST, "actualSampleName", id="6659"),
+        pytest.param(11658, SAMPLE_POSITION_LIST, SAMPLE_MOVER, "sampleName", id="11658"),
+    ],
+)
+def test_sample_name_without_the_proposal_property(
+    sample_run, proposal, source, other_source, other_key, source_present
+):
+    properties = {other_source: {other_key: [b"other"] * 3}}
+    if source_present:
+        properties[source] = {"unrelated": [b"value"] * 3}
 
-    with sample_run(properties) as run:
+    with sample_run(properties, proposal=proposal) as run:
         assert sample_name(run, 100) == "-"
         assert sample_name(run) == "-"
 
@@ -66,40 +75,44 @@ def test_sample_name_without_the_actual_name_property(sample_run, recorded):
 @pytest.mark.parametrize(
     ("proposal", "expected", "run_names"),
     [
-        (
+        pytest.param(
             6659,
-            ["actual", "mover-101", "mover-102", "mover-103", "UNKNOWN", "-"],
-            ["UNKNOWN", "actual", "mover-101", "mover-102", "mover-103"],
+            ["mover-Z", "UNKNOWN", "mover-A", "-", "", "mover-Z"],
+            ["", "UNKNOWN", "mover-A", "mover-Z"],
+            id="6659",
         ),
-        (
+        pytest.param(
             11658,
-            ["actual", "UNKNOWN", "-", "", "UNKNOWN", "-"],
-            ["", "UNKNOWN", "actual"],
+            ["actual", "position-101", "-", "position-103", "position-104", "-"],
+            ["actual", "position-101", "position-103", "position-104"],
+            id="11658",
         ),
     ],
 )
-def test_legacy_sample_mover_fallback_depends_on_proposal_and_exact_train(
+def test_sample_name_uses_only_the_proposal_source_on_each_train(
     sample_run, proposal, expected, run_names
 ):
     with sample_run(
         {
             SAMPLE_POSITION_LIST: {
-                "actualSampleName": [b"actual", b"UNKNOWN", b"", b"UNKNOWN"]
+                "actualSampleName": [
+                    b"actual", b"position-101", b"position-103", b"position-104"
+                ]
             },
             SAMPLE_MOVER: {
                 "sampleName": [
-                    b"ignored",
-                    b"mover-101",
-                    b"mover-102",
-                    b"mover-103",
+                    b"mover-Z",
+                    b"UNKNOWN",
+                    b"mover-A",
                     b"",
+                    b"mover-Z",
                 ]
             },
         },
         proposal=proposal,
         counts={
             SAMPLE_POSITION_LIST: [1, 1, 0, 1, 1, 0],
-            SAMPLE_MOVER: [1, 1, 1, 1, 1, 0],
+            SAMPLE_MOVER: [1, 1, 1, 0, 1, 1],
         },
     ) as run:
         assert [sample_name(run, tid) for tid in run.train_ids] == expected
@@ -107,7 +120,7 @@ def test_legacy_sample_mover_fallback_depends_on_proposal_and_exact_train(
         assert sample_name(run, 106) == "-"
 
 
-def test_6659_uses_mover_when_position_list_is_absent(sample_run):
+def test_6659_uses_mover_without_a_position_list(sample_run):
     with sample_run(
         {SAMPLE_MOVER: {"sampleName": [b"mover"] * 3}}, proposal=6659
     ) as run:
