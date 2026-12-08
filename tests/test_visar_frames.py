@@ -387,10 +387,12 @@ def test_missing_delay_keeps_the_image_plottable_in_pixels(monkeypatch):
     camera.run = {}
     camera.compute = Mock()
     camera.format = Mock(return_value="Test camera")
-    monkeypatch.setattr(visar, "sample_name", lambda run, tid: "sample")
+    read_sample = Mock(return_value="sample")
+    monkeypatch.setattr(visar, "sample_name", read_sample)
     figure = Figure()
     ax = camera.plot(103, ax=figure.subplots(), fig=figure)
 
+    read_sample.assert_called_once_with(camera.run, 100)
     assert "pixel" in ax.get_xlabel()
     assert ax.images[0].get_extent()[:2] == [0, 2]
     assert not ax.collections
