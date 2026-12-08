@@ -120,19 +120,30 @@ def read_dipole_profiles(
     wavelength_nm: int,
     channel: int,
     *,
+    offset: int | None = None,
     windows: Iterable[OffsetWindow] | None = None,
 ) -> list[DipoleProfile]:
     """Read one channel's recorded waveforms in physical trigger order.
 
-    Use channel 1–4 at 515 nm or channel 1–8 at 1030 nm. Offsets are
-    recorded train ID minus physical trigger ID. The default windows use
-    the supplied run's proposal metadata. Proposal 11658 uses
-    offsets 0 through +1 at 515 nm because run 936 includes a +1
-    recording, and uses +1 at 1030 nm. Other proposals use offset 0.
-    Supply ``windows`` to override these defaults, including an empty
-    iterable to leave all triggers unconfigured.
+    Use channel 1–4 at 515 nm or channel 1–8 at 1030 nm. The train ID offset is
+    the recorded train ID minus the physical trigger ID. Supply ``offset``
+    to require an exact signed train offset for every trigger. For example,
+    ``read_dipole_profiles(run, 515, 2, offset=1)`` looks for the waveform
+    recorded at each trigger ID plus one. Supply either ``offset`` or
+    ``windows``. An empty ``windows`` iterable leaves all triggers unconfigured.
+
+    Call ``read_dipole_profiles(run, 515, 2)`` for automatic matching within
+    the bounds for the run's proposal. Proposal 11658 uses offsets 0 through
+    +1 at 515 nm because run 936 includes a +1 recording, and uses +1 at
+    1030 nm. Other proposals use offset 0. To search a different range,
+    pass e.g. ``windows=[OffsetWindow(-4, 4)]``. A match requires a single
+    recording in the trigger's window that no other trigger can claim.
 
     Missing, ambiguous and unconfigured results have no waveform.
+    ``profile.match.trigger_id`` is the physical shot train ID.
+    For a match, ``profile.match.recorded_id`` gives the scope's recorded
+    train ID and ``profile.match.offset`` gives its signed difference from
+    the trigger ID.
     A matched waveform preserves the recorded ``data.corrected`` samples
     and their native time axis. The signal has a ``units`` attribute only
     when the file supplies one. The time coordinate is labelled
@@ -150,6 +161,12 @@ def read_dipole_profiles(
         raise ValueError(
             f"channel must be between 1 and {channel_count} at {wavelength_nm} nm"
         )
+
+    if offset is not None:
+        if windows is not None:
+            raise ValueError("offset and windows are mutually exclusive")
+        offset = _integer(offset, "offset")
+        windows = (OffsetWindow(offset, offset),)
 
     triggers = dipole_trigger(run)
     if windows is None:

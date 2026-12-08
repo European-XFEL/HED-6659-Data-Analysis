@@ -139,12 +139,17 @@ def test_515_default_does_not_choose_between_both_eligible_tags(profile_run):
 
 def test_profile_reads_channel_time_units_at_each_recorded_tag(profile_run):
     with profile_run(
-        [100, 101, 120, 121],
+        [100, 121],
+        wavelength=515,
         time_unit=b"ns",
-        time_unit_overrides={101: b"us", 121: b"ms"},
+        time_unit_overrides={100: b"us", 121: b"ms"},
     ) as run:
-        profiles = read_dipole_profiles(run, 1030, 2)
+        profiles = read_dipole_profiles(run, 515, 2)
 
+    assert [profile.match for profile in profiles] == [
+        TrainIdMatch(100, (100,), "matched", 100, 0),
+        TrainIdMatch(120, (121,), "matched", 121, 1),
+    ]
     assert [profile.waveform.time.attrs["units"] for profile in profiles] == [
         "us",
         "ms",
@@ -174,6 +179,49 @@ def test_profile_accepts_bounded_and_empty_window_overrides(profile_run):
     assert empty_windows == [
         DipoleProfile(TrainIdMatch(tag, (), "unconfigured"), None) for tag in (100, 120)
     ]
+
+
+@pytest.mark.parametrize("offset", [4, np.int64(-3), 0])
+def test_profile_uses_exact_signed_offset(profile_run, offset):
+    tags = [107, 109, 110, 111, 113, 114]
+    with profile_run(tags, triggers=(110, 120)) as run:
+        matched, missing = read_dipole_profiles(run, 1030, 2, offset=offset)
+        method_matched, method_missing = DIPOLE(None, run).profiles(
+            1030, 2, offset=offset
+        )
+
+    recorded_id = 110 + int(offset)
+    assert (
+        matched.match
+        == method_matched.match
+        == TrainIdMatch(110, (recorded_id,), "matched", recorded_id, int(offset))
+    )
+    assert (
+        missing
+        == method_missing
+        == DipoleProfile(TrainIdMatch(120, (), "missing"), None)
+    )
+    xr.testing.assert_identical(matched.waveform, method_matched.waveform)
+    np.testing.assert_array_equal(matched.waveform, SIGNAL + tags.index(recorded_id))
+    np.testing.assert_array_equal(matched.waveform.time, TIME)
+
+
+@pytest.mark.parametrize("offset", [True, np.bool_(False), 1.0])
+def test_profile_rejects_non_integer_offsets(profile_run, offset):
+    with profile_run([101]) as run:
+        with pytest.raises(TypeError, match="offset"):
+            read_dipole_profiles(run, 1030, 2, offset=offset)
+        with pytest.raises(TypeError, match="offset"):
+            DIPOLE(None, run).profiles(1030, 2, offset=offset)
+
+
+@pytest.mark.parametrize("windows", [[], [OffsetWindow(0, 0)]], ids=["empty", "set"])
+def test_profile_rejects_combining_offset_and_windows(profile_run, windows):
+    with profile_run([100]) as run:
+        with pytest.raises(ValueError, match=r"offset.*windows|windows.*offset"):
+            read_dipole_profiles(run, 1030, 2, offset=0, windows=windows)
+        with pytest.raises(ValueError, match=r"offset.*windows|windows.*offset"):
+            DIPOLE(None, run).profiles(1030, 2, offset=0, windows=windows)
 
 
 def test_profile_does_not_read_ambiguous_acquisitions(profile_run):

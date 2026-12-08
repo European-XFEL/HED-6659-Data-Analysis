@@ -7,8 +7,9 @@ used for the VISAR device at the HED instrument at European XFEL.
 import json
 import logging
 from bisect import bisect_left
-from dataclasses import asdict
 from collections import Counter
+from collections.abc import Iterable
+from dataclasses import asdict
 from functools import cached_property, wraps
 from inspect import getmembers, ismethod
 from math import ceil
@@ -307,23 +308,30 @@ class DIPOLE(SaveFriend):
     def energy(self):
         return self._scalar("dipole_energy")
 
-    def profiles(self, wavelength_nm: int, channel: int, *, windows=None) -> list[DipoleProfile]:
+    def profiles(
+        self,
+        wavelength_nm: int,
+        channel: int,
+        *,
+        offset: int | None = None,
+        windows: Iterable[OffsetWindow] | None = None,
+    ) -> list[DipoleProfile]:
         """Read a profile scope channel for the run's physical laser triggers.
 
-        Each matched profile has a signal array with the channel's native time
-        coordinate. Inspect `profile.match` for the trigger, recorded tag and
-        association status. These records are also available on a camera via
-        `camera.dipole.profiles(...)`. They are loaded only on request.
+        For automatic matching within the proposal's bounds, call
+        ``camera.dipole.profiles(515, 2)``. To select the waveform recorded
+        at each trigger ID plus one, call ``camera.dipole.profiles(515, 2, offset=1)``.
+        Supply either ``offset`` or ``windows``. See ``read_dipole_profiles``
+        for proposal defaults and window overrides.
 
-        For example, to inspect channel 2 of the 1030 nm scope::
-
-            for profile in camera.dipole.profiles(1030, 2):
-                if profile.waveform is not None:
-                    print(profile.match.trigger_id, profile.waveform.time.attrs["units"])
-
-        See `read_dipole_profiles` for proposal defaults and window overrides.
+        Inspect ``profile.match.trigger_id`` for the physical shot train ID.
+        For a match, ``profile.match.recorded_id`` gives the scope's recorded train ID,
+        ``profile.match.offset`` gives its difference from the trigger ID,
+        and ``profile.waveform`` contains the signal with its native time axis.
         """
-        return read_dipole_profiles(self.run, wavelength_nm, channel, windows=windows)
+        return read_dipole_profiles(
+            self.run, wavelength_nm, channel, offset=offset, windows=windows
+        )
 
     def _power_traces(self, threshold_sigma, margin):
         if not np.isfinite(threshold_sigma) or threshold_sigma < 0:
