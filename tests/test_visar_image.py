@@ -95,7 +95,7 @@ from hed_6659.visar import build_dewarp_maps, correct_binned_image, correct_kepl
     subprocess.run([sys.executable, "-c", script], check=True)
 
 
-@pytest.mark.parametrize("camera_name", ["_StreakCamera", "_VISAR_1w", "_KEPLER"])
+@pytest.mark.parametrize("camera_name", ["_StreakCamera", "_VISAR", "_KEPLER"])
 def test_camera_image_preserves_train_coordinates_and_caches_pixels(
     camera_name, kepler_sample
 ):

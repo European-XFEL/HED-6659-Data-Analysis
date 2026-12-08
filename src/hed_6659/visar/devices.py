@@ -1,5 +1,8 @@
 """Recorded sources for HED streak cameras."""
 
+BINNED_VISAR_CAMERAS = ("VISAR_1w", "VISAR_2w")
+KEPLER_CAMERAS = ("KEPLER1", "KEPLER2")
+
 VISAR_DEVICES = {
     "KEPLER1": {
         "arm": "COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_1",
@@ -18,6 +21,12 @@ VISAR_DEVICES = {
         "trigger": "HED_EXP_VISAR/TSYS/ARM_3_TRIG",
         "detector": ("HED_EXP_VISAR/EXP/ARM_3_STREAK:daqOutput", "data.image.pixels"),
         "ctrl": "HED_EXP_VISAR/EXP/ARM_3_STREAK",
+    },
+    "VISAR_2w": {
+        "arm": "COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_2",
+        "trigger": "HED_EXP_VISAR/TSYS/ARM_2_TRIG",
+        "detector": ("HED_IA2_LH/EXP/HAM_STREAK_CAMERA:daqOutput", "data.image.pixels"),
+        "ctrl": "HED_IA2_LH/EXP/HAM_STREAK_CAMERA",
     },
     "SOP": {
         "trigger": "HED_EXP_VISAR/TSYS/SOP_TRIG",

@@ -8,11 +8,12 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.ndimage import median_filter
 from scipy.stats import chi2
 
+from .devices import BINNED_VISAR_CAMERAS, KEPLER_CAMERAS
+
 SAMPLE_SPACING_NS = 0.16
 FUTURE_POINTS = 1
 CLUSTER_TOLERANCE_NS = 1.2 * FUTURE_POINTS * SAMPLE_SPACING_NS
 _KEPLER_SIZE = 1024
-_KEPLER_CAMERAS = ("KEPLER1", "KEPLER2")
 
 
 def _fringe_roi(reference):
@@ -126,7 +127,7 @@ class ShockReference:
 
     The region of interest, fringe wavelength and reference phase are reused
     by each call to :meth:`candidates`. KEPLER1 and KEPLER2 use a 1024 by 1024
-    detection grid. VISAR_1w uses the original image grid.
+    detection grid. VISAR_1w and VISAR_2w use the original image grid.
 
     For a series of shots with the same corrected reference::
 
@@ -136,11 +137,11 @@ class ShockReference:
     """
 
     def __init__(self, reference, *, camera="VISAR_1w"):
-        if camera not in ("VISAR_1w", *_KEPLER_CAMERAS):
+        if camera not in (*BINNED_VISAR_CAMERAS, *KEPLER_CAMERAS):
             raise ValueError(
                 f"Unsupported camera for VISAR shock detection: {camera!r}"
             )
-        self._resize = camera in _KEPLER_CAMERAS
+        self._resize = camera in KEPLER_CAMERAS
         reference = np.asarray(reference)
         self._shape = reference.shape
         self._roi = None
@@ -242,7 +243,7 @@ def shock_candidates(
     spatial positions, and columns follow the shot's strictly increasing
     calibrated time axis in ns. KEPLER1 and KEPLER2 images are linearly resized
     to 1024 by 1024 with a uniform time grid spanning the first and last time
-    values. VISAR_1w keeps its original image and time grid.
+    values. VISAR_1w and VISAR_2w keep their original image and time grids.
 
     W and F count past and future samples at spacing ds (ns). The detector uses
     p_thresh for each of regs spatial regions and returns crossings from the

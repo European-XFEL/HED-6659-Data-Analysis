@@ -9,6 +9,7 @@ from hed_6659.visar.association import TrainIdMatch
 
 TRIGGER_SOURCE = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE"
 CAMERA_KEY = "HED_SYDOR_TEST/CAM/KEPLER_2:daqOutput", "data.image.pixels"
+HAM_KEY = "HED_IA2_LH/EXP/HAM_STREAK_CAMERA:daqOutput", "data.image.pixels"
 ARM_3_KEY = "HED_EXP_VISAR/EXP/ARM_3_STREAK:daqOutput", "data.image.pixels"
 TRACE_KEY = "HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", "ch1.corrected"
 ENERGY_KEY = "APP_DIPOLE/MDL/DIPOLE_DIAGNOSTIC", "energy2W"
@@ -91,6 +92,16 @@ def test_visar_1w_association_accepts_variable_offsets_within_a_window(
     exact = match if offset == 1 else TrainIdMatch(trigger, (), "missing")
     assert associate_run(run, {"VISAR_1w": [OffsetWindow(1, 1)]}) == {
         "VISAR_1w": [exact]
+    }
+
+
+def test_visar_2w_association_reads_ham_detector_tags():
+    run = RecordedRun([100, 200], {HAM_KEY: [80, 100, 201]})
+    assert associate_run(run, {"VISAR_2w": [OffsetWindow(0, 1)]}) == {
+        "VISAR_2w": [
+            TrainIdMatch(100, (100,), "matched", 100, 0),
+            TrainIdMatch(200, (201,), "matched", 201, 1),
+        ]
     }
 
 

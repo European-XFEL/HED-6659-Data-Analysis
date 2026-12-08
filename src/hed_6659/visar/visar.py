@@ -23,9 +23,9 @@ from extra_data import KeyData, by_id, open_run
 from extra_data.exceptions import PropertyNameError, SourceNameError
 from scipy.ndimage import zoom
 
-from .association import TrainIdMatch, _ordered_windows, match_train_ids
+from .association import OffsetWindow, TrainIdMatch, _ordered_windows, match_train_ids
 from .axes import _time_polynomial, space_axis_um, time_axis_ns
-from .devices import VISAR_DEVICES
+from .devices import BINNED_VISAR_CAMERAS, KEPLER_CAMERAS, VISAR_DEVICES
 from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
 from .result import VISARResult
@@ -38,6 +38,11 @@ __all__ = ["VISAR"]
 
 
 log = logging.getLogger(__name__)
+
+_P11658_CAMERA_WINDOWS = {
+    "VISAR_2w": (OffsetWindow(0, 1),),
+    "VISAR_1w": (OffsetWindow(0, 2),),
+}
 
 
 def format_train_ids(data):
@@ -458,7 +463,7 @@ class _StreakCamera(SaveFriend):
         )
 
     def _selection_metadata(self):
-        windows = self._cameras.camera_windows.get(self.name)
+        windows = self._camera_windows
         if self._dipole_trigger_ids:
             method = "offset_windows" if windows is not None else "ordered_frames"
         else:
@@ -616,13 +621,20 @@ class _StreakCamera(SaveFriend):
         return dipole_trigger(self.run).tolist()
 
     @cached_property
+    def _camera_windows(self) -> tuple[OffsetWindow, ...] | None:
+        windows = self._cameras.camera_windows.get(self.name)
+        if windows is None and self.proposal_number == 11658:
+            return _P11658_CAMERA_WINDOWS.get(self.name)
+        return windows
+
+    @cached_property
     def frame_matches(self) -> tuple[TrainIdMatch, ...] | None:
-        """Return the configured association results for the DiPOLE triggers.
+        """Return the offset-window association results for the DiPOLE triggers.
 
         Cameras without offset windows return None. With windows and no
         DiPOLE triggers, the result is empty even for shutter-selected shots.
         """
-        windows = self._cameras.camera_windows.get(self.name)
+        windows = self._camera_windows
         if windows is None:
             return None
         return tuple(
@@ -636,7 +648,11 @@ class _StreakCamera(SaveFriend):
         matches = self.frame_matches
         if triggers:
             if matches is None:
-                offset = int(self.name == "VISAR_1w" and self.run_number > 346)
+                offset = int(
+                    self.name == "VISAR_1w"
+                    and self.proposal_number == 6659
+                    and self.run_number > 346
+                )
                 shots = _match_shot_frames(triggers, frames, offset)
             else:
                 shots = {
@@ -658,7 +674,7 @@ class _StreakCamera(SaveFriend):
             ppu_only_matches = match_train_ids(
                 ppu_triggers.difference(triggers),
                 frames,
-                self._cameras.camera_windows[self.name],
+                self._camera_windows,
             )
             for match in (*matches, *ppu_only_matches):
                 if match.status == "unconfigured":
@@ -1041,8 +1057,11 @@ class _KEPLER(_VISAR):
         return correct_kepler_image(image, *maps)
 
 
-class _VISAR_1w(_VISAR):
-    pass
+_CAMERA_CLASSES = {
+    **dict.fromkeys(KEPLER_CAMERAS, _KEPLER),
+    **dict.fromkeys(BINNED_VISAR_CAMERAS, _VISAR),
+    "SOP": _StreakCamera,
+}
 
 
 class _VISARRun:
@@ -1063,16 +1082,22 @@ class _VISARRun:
         if name not in VISAR_DEVICES:
             raise ValueError(f'name must be one of {", ".join(VISAR_DEVICES)}')
         if name not in self.cameras:
-            cls = {"SOP": _StreakCamera, "VISAR_1w": _VISAR_1w}.get(name, _KEPLER)
-            self.cameras[name] = cls(self, name)
+            self.cameras[name] = _CAMERA_CLASSES[name](self, name)
         return self.cameras[name]
+
+    def recorded_camera_names(self):
+        return (
+            name
+            for name, device in VISAR_DEVICES.items()
+            if device["detector"][0] in self.run.instrument_sources
+        )
 
     @cached_property
     def shock_times(self):
         """Pool camera evidence for each laser trigger before clustering."""
         candidates = {}
-        for name, device in VISAR_DEVICES.items():
-            if name == "SOP" or device["detector"][0] not in self.run.instrument_sources:
+        for name in self.recorded_camera_names():
+            if name == "SOP":
                 continue
             try:
                 for trigger, times in self.camera(name)._shock_candidates():
@@ -1085,12 +1110,12 @@ class _VISARRun:
 def save_visar_run(
     proposal, run_number, config_file, output, *, camera_windows=None, dipole_windows=None
 ):
-    """Write camera products with the same camera and DiPOLE windows as VISAR()."""
+    """Write products for recorded cameras using the same windows as VISAR()."""
     cameras = _VISARRun(
         open_run(proposal, run_number), config_file,
         camera_windows=camera_windows, dipole_windows=dipole_windows,
     )
-    for name in VISAR_DEVICES:
+    for name in cameras.recorded_camera_names():
         try:
             cameras.camera(name).save(output)
         except Exception:
@@ -1110,16 +1135,17 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
 
         from hed_6659.visar import VISAR, write_visar_h5
 
-        camera = VISAR(run, "KEPLER2", config_file, camera_windows=windows)
+        # On proposal 11658, use usr/Shared/metro/visar_calibration_values_new.toml.
+        camera = VISAR(run, "VISAR_2w", config_file)
         result = camera.analyze()
         shot = result.data.image.sel(trainId=frame_id)
         write_visar_h5(result, "visar.h5")
 
     Parameters:
-        run (DataCollection): The run data collection object containing the data
-            for the VISAR device. name (str): The name of the VISAR device to
-            instantiate. Must be one of "KEPLER1", "KEPLER2", "VISAR_1w", "SOP".
-            Default is "KEPLER1".
+        run (DataCollection): Recorded data for one run.
+        name (str): Camera name. Arm 2 is "KEPLER2" on proposal 6659 and
+            "VISAR_2w" on proposal 11658. Other names are "KEPLER1" (the
+            default), "VISAR_1w" and "SOP".
         config_file (str, optional): Path to the
             configuration file for the VISAR device. If provided, it will be
             used to initialize the CalibrationData.
@@ -1127,7 +1153,8 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
             name, including other cameras used for shock pooling. Each window
             bounds the recorded frame tag minus the DiPOLE trigger ID. For example,
             use `{"SOP": [OffsetWindow(0, 1)]}` for proposal 6659 runs 236–241.
-            A camera omitted from the mapping uses its existing frame-order rule.
+            Proposal 11658 uses offsets 0 to +1 for VISAR_2w and 0 to +2 for
+            VISAR_1w by default. Other cameras use the frame-order rule.
             An explicitly empty sequence leaves its triggers unconfigured.
             Inspect `camera.frame_matches` for candidates and match status.
         dipole_windows (mapping, optional): OffsetWindow sequences for
@@ -1156,8 +1183,9 @@ if __name__ == "__main__":
     r = open_run(6656, 22)
     config = "/gpfs/exfel/data/user/tmichela/tmp/visar_calibration_values_6656.toml"
 
-    for v in VISAR_DEVICES:
-        vis = VISAR(r, name=v, config_file=config)
+    cameras = _VISARRun(r, config)
+    for v in cameras.recorded_camera_names():
+        vis = cameras.camera(v)
         vis.info()
 
         for train_id in vis.train_ids.value:

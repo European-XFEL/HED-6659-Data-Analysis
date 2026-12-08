@@ -14,7 +14,13 @@ from hed_6659.visar import VISAR, OffsetWindow, VISARResult, visar, write_visar_
 
 
 @pytest.fixture
-def make_camera(monkeypatch, tmp_path):
+def make_camera(monkeypatch, tmp_path, request):
+    name = getattr(request, "param", "SOP")
+    is_ham = name == "VISAR_2w"
+    shot_frame = 101 if is_ham else 103
+    proposal = 11658 if is_ham else 6659
+    sweep = 20 if is_ham else 10
+
     class Run(dict):
         control_sources = frozenset()
 
@@ -22,9 +28,9 @@ def make_camera(monkeypatch, tmp_path):
             return self
 
         def run_metadata(self):
-            return {"proposalNumber": 6659, "runNumber": 383}
+            return {"proposalNumber": proposal, "runNumber": 383}
 
-    frames = np.array([80, 103], dtype=np.uint64)
+    frames = np.array([80, shot_frame], dtype=np.uint64)
     image = np.full((2, 2, 3), 14, dtype=np.uint16)
     detector = Mock()
     detector.train_id_coordinates.return_value = frames
@@ -42,26 +48,47 @@ def make_camera(monkeypatch, tmp_path):
         )
         return key
 
-    devices = visar.VISAR_DEVICES["SOP"]
+    if is_ham:
+        devices = {
+            "detector": (
+                "HED_IA2_LH/EXP/HAM_STREAK_CAMERA:daqOutput",
+                "data.image.pixels",
+            ),
+            "ctrl": "HED_IA2_LH/EXP/HAM_STREAK_CAMERA",
+            "trigger": "HED_EXP_VISAR/TSYS/ARM_2_TRIG",
+            "arm": "COMP_HED_VISAR/MDL/VISAR_SENSITIVITY_ARM_2",
+        }
+    else:
+        devices = visar.VISAR_DEVICES["SOP"]
+    trigger_property = "actualPosition" if is_ham else "actualDelay"
     run = Run(
         {
             devices["detector"]: detector,
-            devices["trigger"]: {"actualDelay": control(sweep_delay, "ns")},
-            devices["ctrl"]: SimpleNamespace(run_value=lambda key: "10 ns"),
+            devices["trigger"]: {trigger_property: control(sweep_delay, "ns")},
+            devices["ctrl"]: SimpleNamespace(run_value=lambda key: f"{sweep} ns"),
             visar.DIPOLE_SCALAR_KEYS["dipole_energy"]: control(energy, "J"),
             visar.DIPOLE_SCALAR_KEYS["dipole_delay"]: control(delay, "ns"),
         }
     )
+    run.instrument_sources = {devices["detector"][0]}
+    if is_ham:
+        run[devices["arm"]] = {
+            "zeroDelayPosition": control(sweep_delay, "mm"),
+            "etalonThickness": control(sweep_delay, "mm"),
+            "motorDisplacement": control(sweep_delay, "mm"),
+            "sensitivity": control(sweep_delay, "km/s"),
+            "temporalDelay": control(sweep_delay, "ns"),
+        }
     config = tmp_path / "calibration.toml"
     config.write_text(
         toml.dumps(
             {
                 "global": {"dx": 2},
-                "SOP": {
-                    "pixDipole_0ns": {"10ns": 0},
+                name: {
+                    "pixDipole_0ns": {f"{sweep}ns": 0},
                     "pixXray": 1,
-                    "positionTrigger_ref": {"10ns": 0},
-                    "timeAxisPolynomial": {"10ns": [1]},
+                    "positionTrigger_ref": {f"{sweep}ns": 0},
+                    "timeAxisPolynomial": {f"{sweep}ns": [1]},
                 },
             }
         )
@@ -80,8 +107,9 @@ def make_camera(monkeypatch, tmp_path):
         ),
     )
 
-    def make(windows):
-        return VISAR(run, "SOP", config, camera_windows={"SOP": windows})
+    def make(windows=None):
+        camera_windows = None if windows is None else {name: windows}
+        return VISAR(run, name, config, camera_windows=camera_windows)
 
     return make
 
@@ -145,6 +173,30 @@ def test_analyze_preserves_diagnostics_for_an_empty_selection(make_camera, tmp_p
     xr.testing.assert_identical(result.calibration, xr.Dataset())
 
     path = tmp_path / "empty.h5"
+    write_visar_h5(result, path)
+    assert_written_result(path, result)
+
+
+@pytest.mark.parametrize("make_camera", ["VISAR_2w"], indirect=True)
+def test_analyze_and_write_ham_camera(make_camera, tmp_path):
+    result = make_camera().analyze()
+
+    assert result.camera_name == "VISAR_2w"
+    assert result.data.trainId.values.tolist() == [80, 101]
+    assert result.data.type.values.tolist() == ["reference", "shot"]
+    selection = json.loads(result.data.attrs["frame_selection"])
+    assert selection["shot_frames"] == [[100, 101]]
+    np.testing.assert_array_equal(result.data.image, np.full((2, 4, 6), 14))
+    np.testing.assert_allclose(
+        result.data["Time axis"].sel(trainId=101), np.arange(6) - 1
+    )
+    np.testing.assert_allclose(result.data.Sensitivity, [1, 2])
+    assert result.data.Sensitivity.attrs["units"] == "km/s"
+    assert result.data["Sweep time"].item() == 20
+    assert result.data.Shocks.sizes == {"trainId": 2, "Shock time": 0}
+    np.testing.assert_allclose(result.dipole.Energy.sel(trainId=101), 12)
+
+    path = tmp_path / "run.h5"
     write_visar_h5(result, path)
     assert_written_result(path, result)
 

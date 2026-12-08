@@ -31,7 +31,7 @@ def _as_frames(image: np.ndarray) -> np.ndarray:
 
 
 def correct_binned_image(image: np.ndarray) -> np.ndarray:
-    """Correct 2×2 binning and orientation for SOP and VISAR 1w frames.
+    """Correct 2×2 binning and orientation for SOP, VISAR_1w and VISAR_2w frames.
 
     The established calibration grid has shape `(2 * rows, 2 * columns)`.
     Use OpenCV cubic interpolation with the output row count as the resize

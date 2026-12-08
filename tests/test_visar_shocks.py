@@ -49,7 +49,7 @@ def test_stationary_fringes_and_blank_frames():
         assert np.size(shock_candidates(frame, frame, time)) == 0
 
 
-@pytest.mark.parametrize("camera", ["VISAR_1w", "KEPLER1", "KEPLER2"])
+@pytest.mark.parametrize("camera", ["VISAR_1w", "VISAR_2w", "KEPLER1", "KEPLER2"])
 def test_prepared_reference_matches_detector_on_camera_grid(camera):
     rows, cols = np.ogrid[:100, :200]
     reference, _, _ = fringe_images(0, 400)
