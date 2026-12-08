@@ -3,6 +3,8 @@
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from numbers import Integral
+from typing import Literal
 
 import numpy as np
 import xarray as xr
@@ -11,6 +13,7 @@ from extra_data.exceptions import PropertyNameError, SourceNameError, TrainIDErr
 
 from ..utils import dipole_trigger
 from .association import OffsetWindow, TrainIdMatch, _integer, match_train_ids
+from .profile_timing import match_profile_timestamps
 
 _CHANNEL_COUNTS = {515: 4, 1030: 8}
 _P11658_WINDOWS = {515: OffsetWindow(0, 1), 1030: OffsetWindow(1, 1)}
@@ -22,6 +25,7 @@ class DipoleProfile:
 
     match: TrainIdMatch
     waveform: xr.DataArray | None
+    association_method: Literal["timestamp", "offset_window"] = "offset_window"
 
 
 def _read_entry(key, field, tag, context):
@@ -120,26 +124,33 @@ def read_dipole_profiles(
     wavelength_nm: int,
     channel: int,
     *,
-    offset: int | None = None,
-    windows: Iterable[OffsetWindow] | None = None,
+    train_id_offset: int | OffsetWindow | Iterable[OffsetWindow] | None = None,
 ) -> list[DipoleProfile]:
     """Read one channel's recorded waveforms in physical trigger order.
 
     Use channel 1–4 at 515 nm or channel 1–8 at 1030 nm. The train ID offset is
-    the recorded train ID minus the physical trigger ID. Supply ``offset``
-    to require an exact signed train offset for every trigger. For example,
-    ``read_dipole_profiles(run, 515, 2, offset=1)`` looks for the waveform
-    recorded at each trigger ID plus one. Supply either ``offset`` or
-    ``windows``. An empty ``windows`` iterable leaves all triggers unconfigured.
+    the recorded train ID minus the physical trigger ID. An integer
+    ``train_id_offset`` requires that exact signed difference for every
+    trigger. For example, ``train_id_offset=1`` looks for the waveform at
+    each trigger ID plus one. Supply an ``OffsetWindow`` or an iterable of
+    windows to search within explicit bounds. An explicit offset or window
+    uses train ID matching for any channel and proposal. An empty iterable
+    leaves all triggers unconfigured.
 
-    Call ``read_dipole_profiles(run, 515, 2)`` for automatic matching within
-    the bounds for the run's proposal. Proposal 11658 uses offsets 0 through
-    +1 at 515 nm because run 936 includes a +1 recording, and uses +1 at
-    1030 nm. Other proposals use offset 0. To search a different range,
-    pass e.g. ``windows=[OffsetWindow(-4, 4)]``. A match requires a single
-    recording in the trigger's window that no other trigger can claim.
+    With ``train_id_offset=None``, proposal 11658 uses timer and scope
+    timestamps for channel 1 at both wavelengths. A match needs a fresh
+    ``ch1.rawIntegration`` update within −50 to +450 ms of the master timer's
+    ``actualTrainId`` update on the physical shot. These bounds describe
+    software update latency. The recorded train ID offset can vary by shot.
+    Incomplete or stale timing evidence yields an unconfigured result.
+    The other channels in proposal 11658
+    use offsets 0 through +1 at 515 nm and +1 at 1030 nm. Other proposals
+    use offset 0. Either association method requires a single candidate
+    that no other trigger can claim.
 
-    Missing, ambiguous and unconfigured results have no waveform.
+    ``profile.association_method`` gives the method used, including for
+    unresolved results. Missing, ambiguous and unconfigured results have
+    no waveform.
     ``profile.match.trigger_id`` is the physical shot train ID.
     For a match, ``profile.match.recorded_id`` gives the scope's recorded
     train ID and ``profile.match.offset`` gives its signed difference from
@@ -162,21 +173,30 @@ def read_dipole_profiles(
             f"channel must be between 1 and {channel_count} at {wavelength_nm} nm"
         )
 
-    if offset is not None:
-        if windows is not None:
-            raise ValueError("offset and windows are mutually exclusive")
-        offset = _integer(offset, "offset")
+    windows = None
+    if isinstance(train_id_offset, OffsetWindow):
+        windows = (train_id_offset,)
+    elif isinstance(train_id_offset, Integral):
+        offset = _integer(train_id_offset, "train_id_offset")
         windows = (OffsetWindow(offset, offset),)
+    elif train_id_offset is not None:
+        invalid_offset = (
+            "train_id_offset must be an integer, an OffsetWindow "
+            "or an iterable of OffsetWindow instances"
+        )
+        if isinstance(train_id_offset, (str, bytes, bytearray)):
+            raise TypeError(invalid_offset)
+        try:
+            windows = iter(train_id_offset)
+        except TypeError as error:
+            raise TypeError(invalid_offset) from error
 
     triggers = dipole_trigger(run)
+    proposal = None
     if windows is None:
         if len(triggers) == 0:
             return []
-        if run.run_metadata().get("proposalNumber") == 11658:
-            window = _P11658_WINDOWS[wavelength_nm]
-        else:
-            window = OffsetWindow(0, 0)
-        windows = (window,)
+        proposal = run.run_metadata().get("proposalNumber")
 
     device = f"HED_DIPOLE/SCOPE/PROFILES_{wavelength_nm}"
     source = f"{device}:ch{channel}.output"
@@ -185,12 +205,26 @@ def read_dipole_profiles(
     except (SourceNameError, PropertyNameError):
         corrected = None
     observed = () if corrected is None else corrected.train_id_coordinates()
-    matches = match_train_ids(triggers, observed, windows)
+    association_method: Literal["timestamp", "offset_window"]
+    if proposal == 11658 and channel == 1:
+        association_method = "timestamp"
+        matches = match_profile_timestamps(run, device, triggers, observed)
+    else:
+        association_method = "offset_window"
+        if windows is None:
+            window = (
+                _P11658_WINDOWS[wavelength_nm]
+                if proposal == 11658
+                else OffsetWindow(0, 0)
+            )
+            windows = (window,)
+        matches = match_train_ids(triggers, observed, windows)
+
     matched_tags = [
         match.recorded_id for match in matches if match.recorded_id is not None
     ]
     if not matched_tags:
-        return [DipoleProfile(match, None) for match in matches]
+        return [DipoleProfile(match, None, association_method) for match in matches]
 
     keys = {"data.corrected": corrected}
     for field in ("data.trainId", "data.nr_points", "data.timeAxis"):
@@ -219,6 +253,7 @@ def read_dipole_profiles(
             None
             if match.recorded_id is None
             else _read_waveform(keys, unit_data, unit_field, match.recorded_id, attrs),
+            association_method,
         )
         for match in matches
     ]

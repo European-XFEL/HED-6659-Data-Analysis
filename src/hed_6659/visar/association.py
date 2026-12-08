@@ -2,7 +2,7 @@
 
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from numbers import Integral
 from typing import Literal
@@ -103,25 +103,34 @@ def match_train_ids(
         for window in ordered_windows
     ]
 
-    candidates_by_trigger: list[tuple[int, ...] | None] = []
-    claims: Counter[int] = Counter()
+    candidates_by_trigger: dict[int, tuple[int, ...] | None] = {}
     for trigger in trigger_ids:
         window_index = bisect_right(starts, trigger) - 1
         if window_index < 0:
-            candidates_by_trigger.append(None)
+            candidates_by_trigger[trigger] = None
             continue
         window = ordered_windows[window_index]
         if window.last_trigger is not None and trigger > window.last_trigger:
-            candidates_by_trigger.append(None)
+            candidates_by_trigger[trigger] = None
             continue
         start = bisect_left(observations, trigger + window.min_offset)
         stop = bisect_right(observations, trigger + window.max_offset)
-        candidates = tuple(observations[start:stop])
-        candidates_by_trigger.append(candidates)
-        claims.update(candidates)
+        candidates_by_trigger[trigger] = tuple(observations[start:stop])
+
+    return _resolve_candidates(candidates_by_trigger)
+
+
+def _resolve_candidates(
+    candidates_by_trigger: Mapping[int, tuple[int, ...] | None],
+) -> list[TrainIdMatch]:
+    """Apply exclusive claims to candidate tuples in trigger order."""
+    claims: Counter[int] = Counter()
+    for candidates in candidates_by_trigger.values():
+        if candidates:
+            claims.update(candidates)
 
     results = []
-    for trigger, candidates in zip(trigger_ids, candidates_by_trigger):
+    for trigger, candidates in candidates_by_trigger.items():
         if candidates is None:
             results.append(TrainIdMatch(trigger, (), "unconfigured"))
         elif not candidates:

@@ -26,13 +26,13 @@ def ppu_trigger(run: DataCollection, offset: int=0) -> DataCollection:
     return trains
 
 
-def dipole_trigger(run: DataCollection, offset: int=0) -> np.ndarray:
-    """Select train IDs based on Dipole trigger information from a DataCollection."""
+def dipole_trigger(run: DataCollection) -> np.ndarray:
+    """Return the physical DiPOLE trigger train IDs in the run."""
     if "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE" not in run.control_sources:
         return np.array([])
 
     seq_start = run["HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE", "sequenceStart"].ndarray()
-    start_train_ids = np.unique(seq_start) + offset
+    start_train_ids = np.unique(seq_start)
 
     tids = [tid for tid in start_train_ids if tid in run.train_ids]
     return np.array(tids)

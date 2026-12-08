@@ -313,24 +313,25 @@ class DIPOLE(SaveFriend):
         wavelength_nm: int,
         channel: int,
         *,
-        offset: int | None = None,
-        windows: Iterable[OffsetWindow] | None = None,
+        train_id_offset: int | OffsetWindow | Iterable[OffsetWindow] | None = None,
     ) -> list[DipoleProfile]:
         """Read a profile scope channel for the run's physical laser triggers.
 
-        For automatic matching within the proposal's bounds, call
-        ``camera.dipole.profiles(515, 2)``. To select the waveform recorded
-        at each trigger ID plus one, call ``camera.dipole.profiles(515, 2, offset=1)``.
-        Supply either ``offset`` or ``windows``. See ``read_dipole_profiles``
-        for proposal defaults and window overrides.
+        The default uses timestamps for channel 1 in proposal 11658 and
+        train ID windows for other channels and proposals. For an exact
+        train ID offset, call e.g.
+        ``camera.dipole.profiles(515, 1, train_id_offset=1)`` to select the
+        waveform recorded at each trigger ID plus one. Pass an ``OffsetWindow``
+        or iterable of windows to search explicit bounds.
 
         Inspect ``profile.match.trigger_id`` for the physical shot train ID.
         For a match, ``profile.match.recorded_id`` gives the scope's recorded train ID,
         ``profile.match.offset`` gives its difference from the trigger ID,
         and ``profile.waveform`` contains the signal with its native time axis.
+        ``profile.association_method`` gives the method used for each result.
         """
         return read_dipole_profiles(
-            self.run, wavelength_nm, channel, offset=offset, windows=windows
+            self.run, wavelength_nm, channel, train_id_offset=train_id_offset
         )
 
     def _power_traces(self, threshold_sigma, margin):
