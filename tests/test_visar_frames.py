@@ -288,11 +288,14 @@ def test_reprocessing_replaces_shock_times_in_hdf5(tmp_path):
     camera.name = "KEPLER1"
     camera.proposal_number, camera.run_number = 6659, 383
     camera.compute = Mock()
-    camera.cal = Mock()
+    camera.cal = SimpleNamespace(dataset=xr.Dataset)
     for frames, width in [([100, 101], 2), ([100, 101], 0), ([100, 101, 120], 1)]:
         camera.dataset = xr.Dataset(
             {"Shocks": (("trainId", "Shock time"), np.ones((len(frames), width)))},
             coords={"trainId": frames},
+        )
+        camera.dipole = SimpleNamespace(
+            compute=Mock(), dataset=xr.Dataset(coords={"trainId": frames})
         )
         camera.to_h5(tmp_path, filename="run.h5")
         with xr.open_dataset(

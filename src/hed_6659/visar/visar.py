@@ -15,7 +15,6 @@ from math import ceil
 from pathlib import Path
 from time import perf_counter
 
-import h5py
 import numpy as np
 import toml
 import xarray as xr
@@ -29,6 +28,7 @@ from .axes import _time_polynomial, space_axis_um, time_axis_ns
 from .devices import VISAR_DEVICES
 from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
+from .result import VISARResult
 from .scope import read_scope
 from .run_association import DIPOLE_SCALAR_KEYS, dipole_offset_windows
 from .shock import ShockReference, group_shocks
@@ -480,6 +480,28 @@ class _StreakCamera(SaveFriend):
             self.dataset["DiPOLE energy"] = self.dipole.energy()
             self.dataset["DiPOLE delay"] = self.dipole.delay()
 
+    def analyze(self) -> VISARResult:
+        """Return the complete, loaded result for this camera.
+
+        The camera and DiPOLE datasets share recorded frame IDs and retain
+        their association with physical triggers. With no selected frames,
+        the result contains empty frame coordinates and selection diagnostics.
+        There is no selected sweep to calibrate in that case.
+        """
+        self.compute()
+        if self.dataset.trainId.size:
+            self.dipole.compute()
+            calibration = self.cal.dataset()
+        else:
+            calibration = xr.Dataset()
+
+        return VISARResult(
+            camera_name=self.name,
+            data=self.dataset.load().copy(deep=False),
+            calibration=calibration.load().copy(deep=False),
+            dipole=self.dipole.dataset.load().copy(deep=False),
+        )
+
     def _data(self, kd: KeyData) -> xr.DataArray:
         data = kd.xarray()
         data.attrs["units"] = kd.units
@@ -839,46 +861,16 @@ class _StreakCamera(SaveFriend):
         return ax
 
     def to_h5(self, output=".", filename="VISAR_p{proposal:06}_r{run:04}.h5"):
-        """Save the corrected VISAR data to an HDF5 file.
+        """Analyze this camera and save its result in `output`.
 
-        This method saves the VISAR object, including, calibration data, and
-        dipole data, to an HDF5 file, in the netCDF format.
-
-        Parameters:
-            output (str): The directory where the HDF5 file will be saved.
-            filename (str): The filename format for the saved HDF5 file,
-                            which can include placeholders for proposal and run
-                            numbers.
+        `filename` accepts proposal and run format fields. See
+        `write_visar_h5` for the camera, calibration and dipole groups.
         """
+        from .hdf5 import write_visar_h5
+
         fname = filename.format(proposal=self.proposal_number, run=self.run_number)
         fpath = Path(output) / fname
-
-        self.compute()
-        with h5py.File(fpath, "a") as store:
-            previous = store.get(self.name)
-            # NetCDF dimensions have a fixed size. Rebuild the camera group if
-            # new frame selection or breakout detection changes its dimensions.
-            replace = previous is not None and (
-                any(
-                    key in previous and previous[key].shape != var.shape
-                    for key, var in self.dataset.variables.items()
-                )
-                or ("Shocks" in previous and "roi_ref" in previous["Shocks"].attrs)
-            )
-            group = f"_new_{self.name}" if replace else self.name
-            try:
-                self.dataset.to_netcdf(fpath, mode="a", group=group, engine="h5netcdf")
-                self.cal.to_h5(fpath, f"{group}/calibration")
-                if replace:
-                    updated = store[group]
-                    for key in previous.keys() - updated.keys():
-                        updated[key] = previous[key]
-                    del store[self.name]
-                    store.move(group, self.name)
-            finally:
-                if replace and group in store:
-                    del store[group]
-
+        write_visar_h5(self.analyze(), fpath)
         fpath.chmod(0o777)
 
     def to_png(
@@ -1112,6 +1104,16 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
 
     For VISAR cameras, shocks() combines phase and amplitude crossings from
     all available cameras for the same laser shot. Its first time is breakout.
+
+    Call `camera.analyze()` to use the complete result in a notebook or pass
+    it to a writer, for example::
+
+        from hed_6659.visar import VISAR, write_visar_h5
+
+        camera = VISAR(run, "KEPLER2", config_file, camera_windows=windows)
+        result = camera.analyze()
+        shot = result.data.image.sel(trainId=frame_id)
+        write_visar_h5(result, "visar.h5")
 
     Parameters:
         run (DataCollection): The run data collection object containing the data

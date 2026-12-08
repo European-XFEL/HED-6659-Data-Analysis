@@ -15,6 +15,7 @@ dependencies = [
     "euxfel-extra",
     "extra-data",
     "fabio",
+    "filelock>=3.12",
     "h5py",
     "h5netcdf",
     "hexrd @ git+https://github.com/HEXRD/hexrd.git@master",

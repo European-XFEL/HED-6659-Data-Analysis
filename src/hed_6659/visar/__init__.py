@@ -4,6 +4,7 @@ from .devices import VISAR_DEVICES
 __all__ = [
     "DIPOLE",
     "VISAR",
+    "VISARResult",
     "VISAR_DEVICES",
     "OffsetWindow",
     "ShockReference",
@@ -17,10 +18,19 @@ __all__ = [
     "shock_candidates",
     "space_axis_um",
     "time_axis_ns",
+    "write_visar_h5",
 ]
 
 
 def __getattr__(name):
+    if name == "VISARResult":
+        from .result import VISARResult
+
+        return VISARResult
+    if name == "write_visar_h5":
+        from .hdf5 import write_visar_h5
+
+        return write_visar_h5
     if name in {"ShockReference", "group_shocks", "shock_candidates"}:
         from . import shock
 
