@@ -3,6 +3,7 @@ from .devices import VISAR_DEVICES
 
 __all__ = [
     "DIPOLE",
+    "DipoleProfile",
     "VISAR",
     "VISARResult",
     "VISAR_DEVICES",
@@ -14,6 +15,7 @@ __all__ = [
     "correct_kepler_image",
     "group_shocks",
     "match_train_ids",
+    "read_dipole_profiles",
     "save_visar_run",
     "shock_candidates",
     "space_axis_um",
@@ -23,6 +25,10 @@ __all__ = [
 
 
 def __getattr__(name):
+    if name in {"DipoleProfile", "read_dipole_profiles"}:
+        from . import profiles
+
+        return getattr(profiles, name)
     if name == "VISARResult":
         from .result import VISARResult
 

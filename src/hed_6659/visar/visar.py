@@ -28,6 +28,7 @@ from .axes import _time_polynomial, space_axis_um, time_axis_ns
 from .devices import BINNED_VISAR_CAMERAS, KEPLER_CAMERAS, VISAR_DEVICES
 from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
+from .profiles import DipoleProfile, read_dipole_profiles
 from .result import VISARResult
 from .scope import read_scope
 from .run_association import DIPOLE_SCALAR_KEYS, dipole_offset_windows
@@ -169,9 +170,10 @@ class SaveFriend:
 class DIPOLE(SaveFriend):
     """Align DiPOLE controls and scope traces with shots or camera frames.
 
-    All channels use the exact physical trigger tag by default. For a scope
-    trace, `dipole_windows` applies to the logical acquisition tag after
-    unpacking. For each control, it applies to the recorded control tag.
+    Energy, delay and power traces use the exact physical trigger tag by
+    default. For a power trace, `dipole_windows` applies to the logical
+    acquisition tag after unpacking. For each control, it applies to the
+    recorded control tag.
     Shutter-selected shots use the camera's recorded tag directly, as does the
     reference delay used for calibration. Reference energy is NaN.
     """
@@ -304,6 +306,24 @@ class DIPOLE(SaveFriend):
     @_cache(name="Energy")
     def energy(self):
         return self._scalar("dipole_energy")
+
+    def profiles(self, wavelength_nm: int, channel: int, *, windows=None) -> list[DipoleProfile]:
+        """Read a profile scope channel for the run's physical laser triggers.
+
+        Each matched profile has a signal array with the channel's native time
+        coordinate. Inspect `profile.match` for the trigger, recorded tag and
+        association status. These records are also available on a camera via
+        `camera.dipole.profiles(...)`. They are loaded only on request.
+
+        For example, to inspect channel 2 of the 1030 nm scope::
+
+            for profile in camera.dipole.profiles(1030, 2):
+                if profile.waveform is not None:
+                    print(profile.match.trigger_id, profile.waveform.time.attrs["units"])
+
+        See `read_dipole_profiles` for proposal defaults and window overrides.
+        """
+        return read_dipole_profiles(self.run, wavelength_nm, channel, windows=windows)
 
     def _power_traces(self, threshold_sigma, margin):
         if not np.isfinite(threshold_sigma) or threshold_sigma < 0:
