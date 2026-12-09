@@ -166,6 +166,11 @@ class ShockReference:
         self._wavelength = wavelength
         self._roi = roi
 
+    @property
+    def usable(self) -> bool:
+        """Whether the reference has a fringe region prepared for detection."""
+        return self._roi is not None
+
     def candidates(
         self,
         shot,
@@ -182,7 +187,7 @@ class ShockReference:
             raise ValueError(
                 "Window sizes, region count and sample spacing must be positive"
             )
-        if self._roi is None:
+        if not self.usable:
             return np.empty(0)
         shot, time = np.asarray(shot), np.asarray(time)
         if (
