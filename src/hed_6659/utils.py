@@ -1,29 +1,23 @@
 from enum import Enum
 from functools import cache
-from PIL import Image
 
 import numpy as np
 from extra_data import DataCollection, by_id
 from extra_data.exceptions import PropertyNameError, SourceNameError
+from PIL import Image
 
 
 @cache
-def ppu_trigger(run: DataCollection, offset: int=0) -> DataCollection:
-    """Select train IDs based on PPU information from a DataCollection."""
+def ppu_trigger(run: DataCollection, offset: int = 0) -> list[int]:
+    """Return run trains covered by a recorded PPU trigger sequence."""
     ppu = run["HED_XTD6_PPU/MDL/PPU_TRIGGER"]
-    seq_start = ppu["trainTrigger.sequenceStart"].ndarray()
-    # The trains picked are the unique values of trainTrigger.sequenceStart
-    # minus the first (previous trigger before this run).
-    start_train_ids = np.unique(seq_start)[1:] + offset
-
-    # Number of trains picked per sequence
+    starts = np.unique(ppu["trainTrigger.sequenceStart"].ndarray())
     n_trains = int(ppu["trainTrigger.numberOfTrains"].as_single_value())
-
-    trains = []
-    for train_id in start_train_ids:
-        trains.extend(list(range(train_id, train_id + n_trains)))
-    # return run.select_trains(by_id[trains])
-    return trains
+    picked = set()
+    for start in starts:
+        first = int(start) + offset
+        picked.update(range(first, first + n_trains))
+    return sorted(picked.intersection(map(int, run.train_ids)))
 
 
 def dipole_trigger(run: DataCollection) -> np.ndarray:

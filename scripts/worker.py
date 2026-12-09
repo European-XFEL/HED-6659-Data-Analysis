@@ -1,18 +1,12 @@
 #!/gpfs/exfel/sw/software/mambaforge/22.11/envs/hexrd/bin/python
-import json
-
-from threading import Thread
+import logging
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-import logging
+
 import toml
-import pyFAI
-import numpy as np
 
 from hed_6659.visar import save_visar_run
-from hed_6659.xrd.varex import XRDProcessor
-from hed_6659.xrd.projection import Projection
-
+from hed_6659.xrd import save_xrd_run
 
 log = logging.getLogger(__name__)
 
@@ -64,52 +58,39 @@ class DataSaver:
         return run_dir_path
 
 
-def _process_varex(proposal, run, output, config):
-    try:
-        config = toml.load(config)['VAREX']
-        poni = pyFAI.load(config['poni'])
-        varex_proj = Projection(
-            instr_path=config['calibration'],
-            projection_instr_path=config['projection']
-        )
-
-        xrd = XRDProcessor(
-            proposal, run,
-            (output / 'VAREX').resolve(),
-            poni,
-            varex_proj,
-        )
-        xrd.process()
-    except Exception:
-        log.warning('XRD processing failed', exc_info=True)
-        return None, 'VAREX', False
-    return None, 'VAREX', True
-
-
 def executor(proposal, run, config, output):
     ds = DataSaver(output)
     output = ds.ensure_directory(run)
-    (output / 'VISAR').mkdir(exist_ok=True)
-    (output / 'VAREX').mkdir(exist_ok=True)
+    (output / "VISAR").mkdir(exist_ok=True)
+    (output / "VAREX").mkdir(exist_ok=True)
 
     # delete h5 file
     for file in output.glob("*.h5"):
         try:
             file.unlink()  # Delete the file
             print(f"Deleted: {file}")
-        except Exception as e:
+        except OSError as e:
             print(f"Error deleting {file}: {e}")
 
+    varex_config = toml.load(config)["VAREX"]
     with ProcessPoolExecutor(max_workers=2) as executor:
         visar = executor.submit(save_visar_run, proposal, run, config, output / "VISAR")
-        varex = executor.submit(_process_varex, proposal, run, output, config)
+        varex = executor.submit(
+            save_xrd_run,
+            proposal,
+            run,
+            output=output / "VAREX",
+            poni=varex_config["poni"],
+            source=varex_config["calibration"],
+            target=varex_config["projection"],
+        )
         visar.result()
-        _, name, success = varex.result()
-        log.info("%s processing %s", name, "succeeded" if success else "failed")
+        varex.result()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     import sys
+
     proposal, run = int(sys.argv[1]), int(sys.argv[2])
     conf_file = sys.argv[3]
     output = sys.argv[4]
