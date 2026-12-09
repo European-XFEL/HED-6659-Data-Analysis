@@ -17,6 +17,7 @@ __all__ = [
     "match_train_ids",
     "read_dipole_profiles",
     "save_visar_run",
+    "select_profile_waveform",
     "shock_candidates",
     "space_axis_um",
     "time_axis_ns",
@@ -25,6 +26,10 @@ __all__ = [
 
 
 def __getattr__(name):
+    if name == "select_profile_waveform":
+        from .profile_window import select_profile_waveform
+
+        return select_profile_waveform
     if name in {"DipoleProfile", "read_dipole_profiles"}:
         from . import profiles
 

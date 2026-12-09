@@ -18,6 +18,9 @@ from hed_6659.visar import VISAR_DEVICES, OffsetWindow
 from hed_6659.visar.association import TrainIdMatch
 from hed_6659.visar.profiles import DipoleProfile
 
+PROFILE_TIME_NS = np.arange(-500.0, 501.0)
+PROFILE_SIGNAL_V = np.where((PROFILE_TIME_NS >= 0) & (PROFILE_TIME_NS <= 10), 8.0, 1.0)
+
 
 def _context(code):
     context = damnit_context.ContextFile.from_str(code)
@@ -358,7 +361,7 @@ class _Laser:
                 for trigger in self.dataset.trainId.values.tolist()
             ]
         return [
-            _profile(100, 101, [0.0, 0.1], [1.0, 2.0], "ns", "V"),
+            _profile(100, 101, PROFILE_TIME_NS, PROFILE_SIGNAL_V, "ns", "V"),
             DipoleProfile(TrainIdMatch(120, (), "missing"), None),
             DipoleProfile(TrainIdMatch(140, (141, 142), "ambiguous"), None),
             _profile(160, 162, [-2.0, 0.0, 5.0], [3.0, 4.0, 7.0], "us", "mV"),
@@ -366,7 +369,7 @@ class _Laser:
 
 
 @pytest.fixture
-def laser_context(monkeypatch):
+def laser_context(monkeypatch, request):
     instances = []
     profile_calls = []
 
@@ -376,21 +379,33 @@ def laser_context(monkeypatch):
         return _Laser(run.triggers, profile_calls)
 
     monkeypatch.setattr(dipole_group, "DIPOLE", build_laser)
-    context = _context("""
+    mode, settings = getattr(request, "param", ("automatic", ""))
+    context = _context(f"""
 from hed_6659.damnit import DiPOLE
 from hed_6659.visar import OffsetWindow
 
 laser = DiPOLE(
-    dipole_windows={"dipole_energy": [OffsetWindow(-1, -1)]},
+    dipole_windows={{"dipole_energy": [OffsetWindow(-1, -1)]}},
     profile_515_channel=2, profile_515_train_id_offset=OffsetWindow(1, 2),
     profile_1030_channel=8, profile_1030_train_id_offset=1,
+    {settings}
 )
 """)
-    return context, instances, profile_calls
+    return context, instances, profile_calls, mode
 
 
+@pytest.mark.parametrize(
+    "laser_context",
+    [
+        ("automatic", ""),
+        ("full", "crop_profiles=False,"),
+        ("fixed", "profile_515_window_ns=(-2, 20),"),
+    ],
+    ids=["automatic", "full", "fixed"],
+    indirect=True,
+)
 def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_path):
-    ctx, instances, profile_calls = laser_context
+    ctx, instances, profile_calls, mode = laser_context
     assert set(ctx.vars_to_dict()) == {
         "laser.triggers",
         "laser.energy",
@@ -435,12 +450,39 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
         assert profile.train_id_offset.values.tolist() == [1, 2]
         assert profile.time_units.values[[0, 3]].tolist() == ["ns", "us"]
         assert profile.signal_units.values[[0, 3]].tolist() == ["V", "mV"]
-        assert profile.sample_start.values[[0, 3]].tolist() == [0, 2]
-        assert profile.sample_count.values.tolist() == [2, 0, 0, 3]
+        start = profile.source_sample_start.values[0]
+        count = profile.sample_count.values[0]
+        if mode == "automatic":
+            assert 0 < start < 500 and 511 < start + count < PROFILE_TIME_NS.size
+        elif mode == "full":
+            assert (start, count) == (0, PROFILE_TIME_NS.size)
+        else:
+            assert (start, count) == (498, 23)
+        second_start, second_count = (1, 1) if mode == "fixed" else (0, 3)
+        assert profile.source_sample_start.values.tolist() == [
+            start,
+            0,
+            0,
+            second_start,
+        ]
+        assert profile.source_sample_count.values.tolist() == [
+            PROFILE_TIME_NS.size,
+            0,
+            0,
+            3,
+        ]
+        assert profile.sample_start.values[[0, 3]].tolist() == [0, count]
+        assert profile.sample_count.values.tolist() == [count, 0, 0, second_count]
         assert profile.candidate_count.values.tolist() == [1, 0, 2, 1]
         assert profile.candidate_train_id.values.tolist() == [101, 141, 142, 162]
-        np.testing.assert_array_equal(profile.time, [0.0, 0.1, -2.0, 0.0, 5.0])
-        np.testing.assert_array_equal(profile.signal, [1.0, 2.0, 3.0, 4.0, 7.0])
+        retained = slice(start, start + count)
+        second = slice(second_start, second_start + second_count)
+        np.testing.assert_array_equal(
+            profile.time, np.r_[PROFILE_TIME_NS[retained], [-2.0, 0.0, 5.0][second]]
+        )
+        np.testing.assert_array_equal(
+            profile.signal, np.r_[PROFILE_SIGNAL_V[retained], [3.0, 4.0, 7.0][second]]
+        )
     with xr.open_dataset(
         fragment, group="laser.profile_1030", engine="h5netcdf"
     ) as missing:
@@ -452,14 +494,24 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
     ) as preview:
         assert preview.time.attrs["units"] == "ns"
         assert preview.attrs["units"] == "V"
-        np.testing.assert_array_equal(preview.time, [0.0, 0.1])
+        np.testing.assert_array_equal(preview.time, PROFILE_TIME_NS[retained])
+        np.testing.assert_array_equal(preview, PROFILE_SIGNAL_V[retained])
 
 
 def test_dipole_context_without_triggers_writes_no_laser_data(laser_context, tmp_path):
-    ctx, instances, profile_calls = laser_context
+    ctx, instances, profile_calls, _ = laser_context
     results = ctx.execute(_LaserRun(), 13, 6659, {})
     assert len(instances) == 1
     assert not profile_calls
     fragment = results.save(tmp_path, 6659, 13)
     with h5py.File(fragment) as stored:
         assert not any(name.startswith("laser.") for name in stored)
+
+
+def test_dipole_context_rejects_fixed_windows_with_full_profiles():
+    with pytest.raises(ValueError, match="Fixed profile windows require crop_profiles"):
+        _context("""
+from hed_6659.damnit import DiPOLE
+
+laser = DiPOLE(crop_profiles=False, profile_515_window_ns=(0, 20))
+""")

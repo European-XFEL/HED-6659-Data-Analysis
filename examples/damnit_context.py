@@ -12,7 +12,11 @@ run has multiple shots, the cell holds one named array per recorded camera
 train ID. Use the trigger_train_id coordinate (or the per-array attribute
 for multiple shots) to join triggered frames to DiPOLE data. The field is
 absent when the shutter alone selected the frames. The profile cells retain
-the native time axes and association status for each trigger.
+the association status for each trigger and use the native time axes. The
+waveforms are cropped around detected pulses by default and record the
+retained sample range. Set crop_profiles=False in DiPOLE to save full captures.
+Set profile_515_window_ns or profile_1030_window_ns to a pair of bounds in ns
+on the scope's native time axis to save a fixed window for that scope.
 
 The dipole_analysis instance can sit alongside an existing shutter or
 trigger-mask group such as the p011658 context's dipole.open.
