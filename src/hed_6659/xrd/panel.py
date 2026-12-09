@@ -8,7 +8,7 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 
 from ..utils import dipole_ppu_open, dipole_trigger, fel_trigger, ppu_trigger
 
-_DEVICES = {
+VAREX_SOURCES = {
     "VAREX1": "HED_EXP_VAREX/CAM/1:daqOutput",
     "VAREX2": "HED_EXP_VAREX/CAM/2:daqOutput",
 }
@@ -29,7 +29,7 @@ class VAREX:
             raise ValueError("n_dark_frames must be positive")
         self.dark_train_ids: tuple[int, ...] = ()
         try:
-            self.data = run[_DEVICES[name], "data.image.pixels"]
+            self.data = run[VAREX_SOURCES[name], "data.image.pixels"]
         except (SourceNameError, PropertyNameError):
             self.data = None
             return

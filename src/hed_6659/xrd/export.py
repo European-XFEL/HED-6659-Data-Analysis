@@ -13,7 +13,7 @@ from matplotlib.figure import Figure
 from PIL import Image
 
 from .result import XRDResult
-from .shock_fraction import estimate_shock_fraction, plot_shock_fraction
+from .shock_fraction import PreshotFit, plot_shock_fraction
 from .varex import XRDProcessor
 
 log = logging.getLogger(__name__)
@@ -152,51 +152,31 @@ def write_xrd_result(result: XRDResult, output):
         _publish(staged, output, absent)
 
 
-def _fit_pair(preshot_id, preshot, shot_id, shot, directory):
-    if preshot is None or shot is None:
-        log.info("No preshot/shot lineout pair for shot %s", shot_id)
-        return None
-    if not np.array_equal(preshot.radial, shot.radial):
-        log.warning("Different q grids for preshot %s and shot %s", preshot_id, shot_id)
-        return None
-    try:
-        fraction = estimate_shock_fraction(preshot.intensity, shot.intensity)
-    except ValueError as exc:
-        log.warning(
-            "Skipping fit for preshot %s and shot %s: %s", preshot_id, shot_id, exc
-        )
-        return None
-    figure = plot_shock_fraction(
-        shot.radial,
-        preshot.intensity,
-        shot.intensity,
-        fraction,
-        preshot_id,
-        shot_id,
-    )
-    figure.savefig(directory / f"shock_fraction_tid_{shot_id}.png", dpi=160)
-    return fraction
-
-
 def _write_run(processor, directory):
     absent = set()
-    preshot_id = preshot = None
+    pairing = PreshotFit()
     with (directory / "shock_fraction.csv").open("w", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(("preshot_train_id", "shot_train_id", "shock_fraction"))
         for train_id in processor.trains:
             result = processor.analyze_train(train_id)
             absent.update(_write_products(result, directory))
-            if result.kind == "preshot":
-                preshot_id, preshot = train_id, result.lineout
-            else:
-                fraction = _fit_pair(
-                    preshot_id, preshot, train_id, result.lineout, directory
+            fit = pairing.update(train_id, result.kind, result.lineout)
+            if fit is not None:
+                writer.writerow((fit.preshot_id, fit.shot_id, fit.fraction))
+                figure = plot_shock_fraction(
+                    result.lineout.radial,
+                    fit.preshot.intensity,
+                    result.lineout.intensity,
+                    fit.fraction,
+                    fit.preshot_id,
+                    fit.shot_id,
                 )
-                if fraction is None:
-                    absent.add(f"shock_fraction_tid_{train_id}.png")
-                else:
-                    writer.writerow((preshot_id, train_id, fraction))
+                figure.savefig(
+                    directory / f"shock_fraction_tid_{train_id}.png", dpi=160
+                )
+            elif result.kind == "shot":
+                absent.add(f"shock_fraction_tid_{train_id}.png")
             del result  # Retain only the preceding lineout when reading the next train.
     return absent
 

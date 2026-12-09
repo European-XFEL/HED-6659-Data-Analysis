@@ -46,7 +46,7 @@ def test_plot_shows_scaled_preshot_and_signed_difference():
 
 def test_run_pairs_only_preceding_fel_only_trains(monkeypatch, tmp_path):
     monkeypatch.setattr(panel, "fel_trigger", lambda run: [60, 20, 40, 30])
-    monkeypatch.setattr(panel, "dipole_trigger", lambda run: [10, 30, 50, 70, 80])
+    monkeypatch.setattr(panel, "dipole_trigger", lambda run: [10, 30, 50, 70, 75, 80])
     q = np.arange(3)
     intensity = np.array([1, 5, 2])
     lineout = SimpleNamespace(radial=q, intensity=intensity)
@@ -59,6 +59,7 @@ def test_run_pairs_only_preceding_fel_only_trains(monkeypatch, tmp_path):
         50: half,
         60: half,
         70: SimpleNamespace(radial=q + 1, intensity=intensity),
+        75: SimpleNamespace(radial=q, intensity=np.full(3, np.nan)),
         80: SimpleNamespace(radial=q, intensity=0.25 * intensity),
     }
     processor = Mock()
@@ -67,7 +68,8 @@ def test_run_pairs_only_preceding_fel_only_trains(monkeypatch, tmp_path):
         lineout=lineouts[tid], kind=processor.trains[tid]
     )
     monkeypatch.setattr(export, "_write_products", lambda result, directory: set())
-    export._write_run(processor, tmp_path)
+    absent = export._write_run(processor, tmp_path)
+    assert absent == {f"shock_fraction_tid_{tid}.png" for tid in (10, 50, 70, 75)}
 
     processor.analyze_train.assert_any_call(30)
     assert processor.analyze_train.call_count == len(lineouts)
