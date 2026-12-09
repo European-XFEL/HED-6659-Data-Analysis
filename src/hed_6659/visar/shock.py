@@ -8,9 +8,12 @@ from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.ndimage import median_filter
 from scipy.stats import chi2
 
+from .devices import BINNED_VISAR_CAMERAS, KEPLER_CAMERAS
+
 SAMPLE_SPACING_NS = 0.16
 FUTURE_POINTS = 1
 CLUSTER_TOLERANCE_NS = 1.2 * FUTURE_POINTS * SAMPLE_SPACING_NS
+_KEPLER_SIZE = 1024
 
 
 def _fringe_roi(reference):
@@ -102,68 +105,168 @@ def _earliest_region(signal, time, sampled_time, W, F, p_thresh, regs, increasin
     return earliest
 
 
+def _detector_image(frame, resize):
+    if frame.dtype.kind not in "biuf":
+        return None
+    if resize:
+        if frame.dtype not in (np.uint8, np.uint16, np.int16, np.float32, np.float64):
+            frame = frame.astype(np.float64)
+    elif frame.dtype.kind == "f" and frame.dtype not in (np.float32, np.float64):
+        frame = frame.astype(np.float64)
+    if not np.isfinite(frame).all():
+        return None
+    if resize:
+        return cv2.resize(
+            frame, (_KEPLER_SIZE, _KEPLER_SIZE), interpolation=cv2.INTER_LINEAR
+        )
+    return frame
+
+
+class ShockReference:
+    """Prepare a corrected reference frame for repeated shock detection.
+
+    The region of interest, fringe wavelength and reference phase are reused
+    by each call to :meth:`candidates`. KEPLER1 and KEPLER2 use a 1024 by 1024
+    detection grid. VISAR_1w and VISAR_2w use the original image grid.
+
+    For a series of shots with the same corrected reference::
+
+        detector = ShockReference(reference, camera="KEPLER2")
+        for shot, time in shot_frames:
+            times = group_shocks(detector.candidates(shot, time))
+    """
+
+    def __init__(self, reference, *, camera="VISAR_1w"):
+        if camera not in (*BINNED_VISAR_CAMERAS, *KEPLER_CAMERAS):
+            raise ValueError(
+                f"Unsupported camera for VISAR shock detection: {camera!r}"
+            )
+        self._resize = camera in KEPLER_CAMERAS
+        reference = np.asarray(reference)
+        self._shape = reference.shape
+        self._roi = None
+        if reference.ndim != 2 or not reference.size:
+            return
+
+        reference = _detector_image(reference, self._resize)
+        if reference is None:
+            return
+        roi = _fringe_roi(reference)
+        if roi is None:
+            return
+        rows, columns = roi
+        if columns.stop - columns.start < 2 or rows.stop - rows.start < 3:
+            return
+
+        reference_roi = reference[roi]
+        wavelength = _carrier_wavelength(reference_roi)
+        if wavelength is None:
+            return
+        self._phase, _ = _phase_amplitude(reference_roi, wavelength)
+        self._wavelength = wavelength
+        self._roi = roi
+
+    @property
+    def usable(self) -> bool:
+        """Whether the reference has a fringe region prepared for detection."""
+        return self._roi is not None
+
+    def candidates(
+        self,
+        shot,
+        time,
+        *,
+        W=19,
+        F=FUTURE_POINTS,
+        p_thresh=1e-5,
+        ds=SAMPLE_SPACING_NS,
+        regs=5,
+    ):
+        """Return unclustered crossing times in ns for one corrected shot frame."""
+        if W < 1 or F < 1 or regs < 1 or ds <= 0 or np.isnan(ds):
+            raise ValueError(
+                "Window sizes, region count and sample spacing must be positive"
+            )
+        if not self.usable:
+            return np.empty(0)
+        shot, time = np.asarray(shot), np.asarray(time)
+        if (
+            shot.shape != self._shape
+            or time.shape != (self._shape[1],)
+            or time.size < 2
+            or time.dtype.kind not in "iuf"
+        ):
+            return np.empty(0)
+
+        if time.dtype not in (np.float32, np.float64):
+            time = time.astype(np.float64)
+        if not np.isfinite(time).all() or np.any(time[1:] <= time[:-1]):
+            return np.empty(0)
+        if self._resize:
+            time = np.linspace(time[0], time[-1], _KEPLER_SIZE)
+        time = time[self._roi[1]]
+        count = (time[1] - time[0]) / ds * len(time)
+        if not np.isfinite(count):
+            return np.empty(0)
+        count = int(count)
+        if count <= W + F:
+            return np.empty(0)
+        sampled_time = np.linspace(time[0], time[-1], count)
+
+        shot = _detector_image(shot, self._resize)
+        if shot is None:
+            return np.empty(0)
+        shot_roi = shot[self._roi]
+        if shot_roi.min() == shot_roi.max():
+            return np.empty(0)
+        shot_phase, amplitude = _phase_amplitude(shot_roi, self._wavelength)
+        phase = np.abs(shot_phase - self._phase)
+        phase_times = _earliest_region(
+            phase, time, sampled_time, W, F, p_thresh, regs, True
+        )
+        amp_times = _earliest_region(
+            amplitude, time, sampled_time, W, F, p_thresh, regs, False
+        )
+        return np.concatenate((phase_times, amp_times))
+
+
 def shock_candidates(
     reference,
     shot,
     time,
     *,
+    camera="VISAR_1w",
     W=19,
     F=FUTURE_POINTS,
     p_thresh=1e-5,
     ds=SAMPLE_SPACING_NS,
     regs=5,
 ):
-    """Return unclustered phase and amplitude crossing times (ns) for one camera.
+    """Return unclustered phase and amplitude crossing times in ns for one shot.
 
-    Rows are spatial positions and columns correspond to the calibrated time
-    axis. W and F are counts of past and future samples at spacing ds (ns).
-    The earliest region is selected independently for each of the two signals.
+    Supply corrected reference and shot images with the same shape. Rows are
+    spatial positions, and columns follow the shot's strictly increasing
+    calibrated time axis in ns. KEPLER1 and KEPLER2 images are linearly resized
+    to 1024 by 1024 with a uniform time grid spanning the first and last time
+    values. VISAR_1w and VISAR_2w keep their original image and time grids.
+
+    W and F count past and future samples at spacing ds (ns). The detector uses
+    p_thresh for each of regs spatial regions and returns crossings from the
+    earliest region independently for phase and amplitude. Unusable evidence
+    returns an empty array. Use :func:`group_shocks` to confirm crossings pooled
+    for the same shot, and :class:`ShockReference` to reuse a reference frame.
     """
-    reference, shot, time = np.asarray(reference), np.asarray(shot), np.asarray(time)
-    if W < 1 or F < 1 or regs < 1 or ds <= 0:
-        raise ValueError(
-            "Window sizes, region count and sample spacing must be positive"
-        )
-    if (
-        reference.ndim != 2
-        or reference.shape != shot.shape
-        or not reference.size
-        or time.shape != (reference.shape[1],)
-        or not np.isfinite(time).all()
-        or np.any(np.diff(time) <= 0)
-        or not np.isfinite(reference).all()
-        or not np.isfinite(shot).all()
-    ):
-        return np.empty(0)
-
-    roi = _fringe_roi(reference)
-    if roi is None:
-        return np.empty(0)
-    time = time[roi[1]]
-    if len(time) < 2 or roi[0].stop - roi[0].start < 3:
-        return np.empty(0)
-    count = int((time[1] - time[0]) / ds * len(time))
-    if count <= W + F:
-        return np.empty(0)
-    sampled_time = np.linspace(time[0], time[-1], count)
-
-    wavelength = _carrier_wavelength(reference[roi])
-    if wavelength is None:
-        return np.empty(0)
-    reference_phase, _ = _phase_amplitude(reference[roi], wavelength)
-    shot_phase, amplitude = _phase_amplitude(shot[roi], wavelength)
-    phase = np.abs(shot_phase - reference_phase)
-    phase_times = _earliest_region(
-        phase, time, sampled_time, W, F, p_thresh, regs, True
+    return ShockReference(reference, camera=camera).candidates(
+        shot, time, W=W, F=F, p_thresh=p_thresh, ds=ds, regs=regs
     )
-    amp_times = _earliest_region(
-        amplitude, time, sampled_time, W, F, p_thresh, regs, False
-    )
-    return np.concatenate((phase_times, amp_times))
 
 
 def group_shocks(candidates, tol=CLUSTER_TOLERANCE_NS):
-    """Return sorted mean times (ns) of complete-linkage clusters of size ≥ 2."""
+    """Confirm shocks from candidate times pooled for one physical shot.
+
+    Cluster times by complete linkage with tolerance tol in ns. Return the
+    sorted mean times in ns of clusters with at least two candidates.
+    """
     times = np.asarray(candidates, dtype=float)
     if times.size < 2:
         return np.empty(0)

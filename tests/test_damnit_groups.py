@@ -1,0 +1,517 @@
+import json
+from collections import Counter
+from dataclasses import asdict
+
+import h5py
+import numpy as np
+import pytest
+import xarray as xr
+
+damnit_context = pytest.importorskip("damnit.context")
+if not hasattr(damnit_context, "Group"):
+    pytest.skip("DAMNIT with Group support is required", allow_module_level=True)
+xmarks = pytest.importorskip("xmarks")
+
+from hed_6659.damnit import dipole as dipole_group
+from hed_6659.damnit import visar as visar_group
+from hed_6659.visar import VISAR_DEVICES, OffsetWindow
+from hed_6659.visar.association import TrainIdMatch
+from hed_6659.visar.profiles import DipoleProfile
+
+PROFILE_TIME_NS = np.arange(-500.0, 501.0)
+PROFILE_SIGNAL_V = np.where((PROFILE_TIME_NS >= 0) & (PROFILE_TIME_NS <= 10), 8.0, 1.0)
+
+
+def _context(code):
+    context = damnit_context.ContextFile.from_str(code)
+    context.check()
+    return context
+
+
+def _values(results, name):
+    return results.cells[name].data
+
+
+def _marks(image):
+    observed = xmarks.get_annotations(image, validate_coords=True)
+    return {mark["id"]: mark for mark in observed["annotations"]}
+
+
+class _CameraRun:
+    def __init__(self, number, *camera_names):
+        self.number = number
+        self.detectors = {VISAR_DEVICES[name]["detector"] for name in camera_names}
+        self.instrument_sources = {source for source, _ in self.detectors}
+
+    def __getitem__(self, key):
+        assert key in self.detectors
+        return object()
+
+
+class _Camera:
+    def __init__(self, run, name, offset, *, single=False, shutter_only=False):
+        reference = 90
+        trigger_ids = [100] if single else [100, 120]
+        shot_ids = [trigger + offset for trigger in trigger_ids]
+        frame_ids = np.array([reference, *shot_ids], dtype=np.uint64)
+        size = frame_ids.size
+        matches = [
+            TrainIdMatch(trigger, (frame,), "matched", frame, offset)
+            for trigger, frame in zip(trigger_ids, shot_ids)
+        ]
+        matches.insert(1, TrainIdMatch(110, (), "missing"))
+        selection = {
+            "method": "shutter" if shutter_only else "offset_windows",
+            "windows": [],
+            "matches": [] if shutter_only else [asdict(match) for match in matches],
+            "shot_frames": list(
+                zip(shot_ids if shutter_only else trigger_ids, shot_ids)
+            ),
+        }
+        self.name = name
+        self.shot_frames = dict(selection["shot_frames"])
+        self.dipole = self
+        self.dataset = xr.Dataset(
+            data_vars={
+                "image": (
+                    ("trainId", "dim_0", "dim_1"),
+                    np.arange(size * 6).reshape(size, 2, 3) + run.number,
+                ),
+            },
+            coords={
+                "trainId": frame_ids,
+                "type": ("trainId", ["reference"] + ["shot"] * len(shot_ids)),
+                "time_axis": (
+                    ("trainId", "dim_1"),
+                    [[0.0, 1.0, 2.0], [1.0, 3.0, 5.0], [2.0, 3.0, 4.0]][:size],
+                    {"units": "ns"},
+                ),
+                "space_axis": (
+                    ("trainId", "dim_0"),
+                    [[-1.0, 1.0]] * size,
+                    {"units": "um"},
+                ),
+            },
+            attrs={"frame_selection": json.dumps(selection)},
+        )
+
+    def frame_data(self):
+        return self.dataset[["image"]]
+
+    def _per_frame(self, values, units):
+        return xr.DataArray(
+            values[: self.dataset.sizes["trainId"]],
+            dims="trainId",
+            coords=self.dataset.trainId.coords,
+            attrs={"units": units},
+        )
+
+    def sweep_time(self):
+        self.dataset["Sweep time"] = xr.DataArray(20, attrs={"units": "ns"})
+        return 20
+
+    def sweep_delay(self):
+        return self._per_frame([2.0, 3.0, 4.0], "ns")
+
+    def fel_delay(self):
+        return self._per_frame([0.0, 4.0, 3.0], "ns")
+
+    def energy(self):
+        return self._per_frame([np.nan, 33.25, np.nan], "J")
+
+    def delay(self):
+        return self._per_frame([0.0, -8.25, np.nan], "ns")
+
+    def sensitivity(self):
+        return self._per_frame([2.0, 2.0, 2.0], "km/s")
+
+    def shocks(self):
+        return xr.DataArray(
+            [[np.nan, np.nan], [3.5, 5.0], [np.nan, np.nan]][
+                : self.dataset.sizes["trainId"]
+            ],
+            dims=("trainId", "Shock time"),
+            coords=self.dataset.trainId.coords,
+            attrs={"units": "ns"},
+        )
+
+
+def test_visar_context_separates_instances_and_keeps_native_frame_ids(
+    monkeypatch, tmp_path
+):
+    built = Counter()
+
+    def build_camera(run, name, config_file, *, camera_windows, dipole_windows):
+        built[run.number, name] += 1
+        offset = 3 if name == "KEPLER1" else -2
+        assert config_file == f"{name}.toml"
+        assert camera_windows == {name: [OffsetWindow(offset, offset)]}
+        return _Camera(run, name, offset)
+
+    monkeypatch.setattr(visar_group, "build_visar", build_camera)
+    ctx = _context("""
+from hed_6659.damnit import VISAR
+from hed_6659.visar import OffsetWindow
+
+first = VISAR(
+    camera="KEPLER1", calibration_file="KEPLER1.toml",
+    camera_windows={"KEPLER1": [OffsetWindow(3, 3)]},
+)
+second = VISAR(
+    camera="VISAR_1w", calibration_file="VISAR_1w.toml",
+    camera_windows={"VISAR_1w": [OffsetWindow(-2, -2)]},
+)
+""")
+    public = (
+        "shot",
+        "reference",
+        "selection",
+        "sweep_time",
+        "sweep_delay",
+        "sensitivity",
+        "shocks",
+        "breakout_time",
+    )
+    assert set(ctx.vars_to_dict()) == {
+        f"{instance}.{var}" for instance in ("first", "second") for var in public
+    }
+
+    results = ctx.execute(_CameraRun(1, "KEPLER1", "VISAR_1w"), 1, 6659, {})
+    assert not results.errors
+    assert built == {(1, "KEPLER1"): 1, (1, "VISAR_1w"): 1}
+    shot = _values(results, "first.shot")
+    assert set(shot.data_vars) == {"shot_103", "shot_123"}
+    first = shot.shot_103
+    assert first.attrs["recorded_train_id"] == 103
+    assert first.attrs["trigger_train_id"] == 100
+    assert first.attrs["train_id_offset"] == 3
+    assert first.Time_103.attrs["units"] == "ns"
+    assert first.Space_103.attrs["units"] == "um"
+    np.testing.assert_array_equal(first.Time_103, [1.0, 3.0, 5.0])
+    np.testing.assert_array_equal(shot.shot_123.Time_123, [2.0, 3.0, 4.0])
+    second = _values(results, "second.shot")
+    assert set(second.data_vars) == {"shot_98", "shot_118"}
+    assert second.shot_98.attrs["train_id_offset"] == -2
+    marks = _marks(first)
+    assert (marks["fel"]["coord"], marks["fel"]["value"]) == ("Time_103", 4.0)
+    assert (marks["breakout"]["coord"], marks["breakout"]["value"]) == ("Time_103", 3.5)
+    assert marks["breakout_delta"]["label"] == "Δt (breakout − FEL) -0.500 ns"
+    assert marks["dipole_energy"]["label"] == "DiPOLE energy 33.25 J"
+    assert marks["dipole_delay"]["label"] == "DiPOLE delay -8.25 ns"
+    assert marks["sweep_delay"]["label"] == "Sweep delay 3 ns"
+    other_marks = _marks(shot.shot_123)
+    assert set(other_marks) == {"fel", "sweep_delay"}
+    assert (other_marks["fel"]["coord"], other_marks["fel"]["value"]) == (
+        "Time_123",
+        3.0,
+    )
+    assert _values(results, "first.reference").trainId.values.tolist() == [90]
+    assert _values(results, "first.sweep_time").item() == 20
+    np.testing.assert_allclose(_values(results, "first.sweep_delay"), [2.0, 3.0, 4.0])
+    assert results.cells["first.sweep_delay"].get_summary() == 3.0
+    selection = json.loads(_values(results, "first.selection"))
+    assert selection["matches"][1]["trigger_id"] == 110
+    assert selection["matches"][1]["status"] == "missing"
+    shocks = _values(results, "first.shocks")
+    assert shocks.trainId.values.tolist() == [103, 123]
+    np.testing.assert_allclose(shocks, [[3.5, 5.0], [np.nan, np.nan]])
+    np.testing.assert_allclose(_values(results, "first.breakout_time"), [3.5, np.nan])
+
+    fragment = results.save(tmp_path, 6659, 1)
+    with xr.open_dataset(
+        fragment, group="first.shot", engine="h5netcdf", decode_timedelta=False
+    ) as stored:
+        assert stored.attrs["frame_selection"] == shot.attrs["frame_selection"]
+        xr.testing.assert_identical(stored.shot_103, first)
+        xr.testing.assert_identical(stored.shot_123, shot.shot_123)
+        assert _marks(stored.shot_103) == marks
+        assert _marks(stored.shot_123) == other_marks
+    with h5py.File(fragment) as stored:
+        assert ".preview/first.shot" not in stored
+    with xr.open_dataarray(
+        fragment, group=".preview/first.reference", engine="h5netcdf"
+    ) as reference:
+        assert reference.dims == ("Space", "Time")
+        np.testing.assert_array_equal(reference.Time, [0.0, 1.0, 2.0])
+
+    filtered = ctx.filter(variables=["first.shot"])
+    later = filtered.execute(_CameraRun(2, "KEPLER1"), 2, 6659, {})
+    assert not later.errors
+    assert built == {(1, "KEPLER1"): 1, (1, "VISAR_1w"): 1, (2, "KEPLER1"): 1}
+    assert _values(later, "first.shot").shot_103.values[0, 0] == 8
+
+
+@pytest.mark.parametrize("camera, shutter_only", [("KEPLER1", False), ("SOP", True)])
+def test_visar_context_saves_single_shot_as_dataarray(
+    camera, shutter_only, monkeypatch, tmp_path
+):
+    def build_camera(run, name, config_file, *, camera_windows, dipole_windows):
+        image_camera = _Camera(run, name, 3, single=True, shutter_only=shutter_only)
+        if shutter_only:
+            image_camera.dataset.time_axis.values[1, :] = np.nan
+            image_camera.shocks = lambda: pytest.fail("SOP has no shock detection")
+        return image_camera
+
+    monkeypatch.setattr(visar_group, "build_visar", build_camera)
+    ctx = _context(f"""
+from hed_6659.damnit import VISAR
+
+camera = VISAR(camera={camera!r}, calibration_file="unused.toml")
+""")
+    results = ctx.execute(_CameraRun(1, camera), 1, 6659, {})
+    assert not results.errors
+    shot = _values(results, "camera.shot")
+    assert isinstance(shot, xr.DataArray)
+    assert shot.trainId.item() == 103
+    np.testing.assert_array_equal(shot.values, [[7, 8, 9], [10, 11, 12]])
+    marks = _marks(shot)
+    if shutter_only:
+        assert shot.dims == ("Space", "camera_column")
+        assert shot.camera_column.attrs["units"] == "pixel"
+        assert "trigger_train_id" not in shot.coords
+        assert "train_id_offset" not in shot.coords
+        assert set(marks) == {"dipole_energy", "dipole_delay", "sweep_delay"}
+    else:
+        assert shot.dims == ("Space", "Time")
+        assert shot.trigger_train_id.item() == 100
+        assert shot.train_id_offset.item() == 3
+        assert (marks["fel"]["coord"], marks["fel"]["value"]) == ("Time", 4.0)
+        assert (marks["breakout"]["coord"], marks["breakout"]["value"]) == (
+            "Time",
+            3.5,
+        )
+
+    fragment = results.save(tmp_path, 6659, 1)
+    with xr.open_dataarray(
+        fragment, group="camera.shot", engine="h5netcdf", decode_timedelta=False
+    ) as stored:
+        xr.testing.assert_identical(stored, shot)
+        assert _marks(stored) == marks
+    with h5py.File(fragment) as stored:
+        assert ".preview/camera.shot" not in stored
+
+
+def test_visar_context_skips_an_absent_camera(monkeypatch, tmp_path):
+    def build_camera(*args, **kwargs):
+        pytest.fail("A run without the detector should not build its VISAR analysis")
+
+    monkeypatch.setattr(visar_group, "build_visar", build_camera)
+    ctx = _context("""
+from hed_6659.damnit import VISAR
+
+camera = VISAR(camera="SOP", calibration_file="unused.toml")
+""")
+    results = ctx.execute(_CameraRun(1), 1, 6659, {})
+    assert set(results.cells) == {"start_time"}
+    fragment = results.save(tmp_path, 6659, 1)
+    with h5py.File(fragment) as stored:
+        assert not any(name.startswith("camera.") for name in stored)
+
+
+def _profile(trigger, recorded_id, time, signal, time_unit, signal_unit):
+    waveform = xr.DataArray(
+        signal,
+        dims="time",
+        coords={"time": xr.Variable("time", time, attrs={"units": time_unit})},
+        attrs={"units": signal_unit},
+    )
+    match = TrainIdMatch(
+        trigger, (recorded_id,), "matched", recorded_id, recorded_id - trigger
+    )
+    return DipoleProfile(match, waveform)
+
+
+class _LaserRun:
+    def __init__(self, *triggers):
+        self.triggers = np.array(triggers, dtype=np.uint64)
+
+
+class _Laser:
+    def __init__(self, triggers, profile_calls):
+        self.dataset = xr.Dataset(coords={"trainId": triggers})
+        self.profile_calls = profile_calls
+
+    def _scalar(self, values, units):
+        return xr.DataArray(
+            values,
+            dims="trainId",
+            coords=self.dataset.coords,
+            attrs={"units": units, "train_id_association": "association metadata"},
+        )
+
+    def energy(self):
+        return self._scalar([8.0, np.nan, np.nan, 12.0], "J")
+
+    def delay(self):
+        return self._scalar([1.0, np.nan, 3.0, 4.0], "ns")
+
+    def trace(self):
+        return xr.DataArray(
+            [[1.0, 2.0], [np.nan, np.nan], [np.nan, np.nan], [3.0, 4.0]],
+            dims=("trainId", "time"),
+            coords=self.dataset.coords,
+            attrs={"units": "GW"},
+        )
+
+    def profiles(self, wavelength_nm, channel, *, train_id_offset):
+        self.profile_calls.append((wavelength_nm, channel, train_id_offset))
+        if wavelength_nm == 1030:
+            return [
+                DipoleProfile(TrainIdMatch(trigger, (), "missing"), None)
+                for trigger in self.dataset.trainId.values.tolist()
+            ]
+        return [
+            _profile(100, 101, PROFILE_TIME_NS, PROFILE_SIGNAL_V, "ns", "V"),
+            DipoleProfile(TrainIdMatch(120, (), "missing"), None),
+            DipoleProfile(TrainIdMatch(140, (141, 142), "ambiguous"), None),
+            _profile(160, 162, [-2.0, 0.0, 5.0], [3.0, 4.0, 7.0], "us", "mV"),
+        ]
+
+
+@pytest.fixture
+def laser_context(monkeypatch, request):
+    instances = []
+    profile_calls = []
+
+    def build_laser(camera, run, *, dipole_windows):
+        assert camera is None
+        instances.append(dipole_windows)
+        return _Laser(run.triggers, profile_calls)
+
+    monkeypatch.setattr(dipole_group, "DIPOLE", build_laser)
+    mode, settings = getattr(request, "param", ("automatic", ""))
+    context = _context(f"""
+from hed_6659.damnit import DiPOLE
+from hed_6659.visar import OffsetWindow
+
+laser = DiPOLE(
+    dipole_windows={{"dipole_energy": [OffsetWindow(-1, -1)]}},
+    profile_515_channel=2, profile_515_train_id_offset=OffsetWindow(1, 2),
+    profile_1030_channel=8, profile_1030_train_id_offset=1,
+    {settings}
+)
+""")
+    return context, instances, profile_calls, mode
+
+
+@pytest.mark.parametrize(
+    "laser_context",
+    [
+        ("automatic", ""),
+        ("full", "crop_profiles=False,"),
+        ("fixed", "profile_515_window_ns=(-2, 20),"),
+    ],
+    ids=["automatic", "full", "fixed"],
+    indirect=True,
+)
+def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_path):
+    ctx, instances, profile_calls, mode = laser_context
+    assert set(ctx.vars_to_dict()) == {
+        "laser.triggers",
+        "laser.energy",
+        "laser.delay",
+        "laser.power",
+        "laser.profile_515",
+        "laser.profile_1030",
+    }
+    results = ctx.execute(_LaserRun(100, 120, 140, 160), 12, 6659, {})
+    assert not results.errors
+    assert instances == [{"dipole_energy": [OffsetWindow(-1, -1)]}]
+    assert Counter(profile_calls) == {(515, 2, OffsetWindow(1, 2)): 1, (1030, 8, 1): 1}
+
+    energy = _values(results, "laser.energy")
+    assert energy.trainId.values.tolist() == [100, 120, 140, 160]
+    assert energy.attrs["units"] == "J"
+    assert energy.attrs["train_id_association"] == "association metadata"
+    np.testing.assert_allclose(energy, [8.0, np.nan, np.nan, 12.0])
+    assert _values(results, "laser.triggers").values.tolist() == [100, 120, 140, 160]
+    np.testing.assert_allclose(_values(results, "laser.delay"), [1.0, np.nan, 3.0, 4.0])
+    assert _values(results, "laser.power").trainId.values.tolist() == [
+        100,
+        120,
+        140,
+        160,
+    ]
+    assert _values(results, "laser.power").attrs["units"] == "GW"
+
+    fragment = results.save(tmp_path, 6659, 12)
+    with xr.open_dataset(
+        fragment, group="laser.profile_515", engine="h5netcdf"
+    ) as profile:
+        assert profile.trainId.values.tolist() == [100, 120, 140, 160]
+        assert profile.status.values.tolist() == [
+            "matched",
+            "missing",
+            "ambiguous",
+            "matched",
+        ]
+        assert profile.matched_trigger_id.values.tolist() == [100, 160]
+        assert profile.recorded_train_id.values.tolist() == [101, 162]
+        assert profile.train_id_offset.values.tolist() == [1, 2]
+        assert profile.time_units.values[[0, 3]].tolist() == ["ns", "us"]
+        assert profile.signal_units.values[[0, 3]].tolist() == ["V", "mV"]
+        start = profile.source_sample_start.values[0]
+        count = profile.sample_count.values[0]
+        if mode == "automatic":
+            assert 0 < start < 500 and 511 < start + count < PROFILE_TIME_NS.size
+        elif mode == "full":
+            assert (start, count) == (0, PROFILE_TIME_NS.size)
+        else:
+            assert (start, count) == (498, 23)
+        second_start, second_count = (1, 1) if mode == "fixed" else (0, 3)
+        assert profile.source_sample_start.values.tolist() == [
+            start,
+            0,
+            0,
+            second_start,
+        ]
+        assert profile.source_sample_count.values.tolist() == [
+            PROFILE_TIME_NS.size,
+            0,
+            0,
+            3,
+        ]
+        assert profile.sample_start.values[[0, 3]].tolist() == [0, count]
+        assert profile.sample_count.values.tolist() == [count, 0, 0, second_count]
+        assert profile.candidate_count.values.tolist() == [1, 0, 2, 1]
+        assert profile.candidate_train_id.values.tolist() == [101, 141, 142, 162]
+        retained = slice(start, start + count)
+        second = slice(second_start, second_start + second_count)
+        np.testing.assert_array_equal(
+            profile.time, np.r_[PROFILE_TIME_NS[retained], [-2.0, 0.0, 5.0][second]]
+        )
+        np.testing.assert_array_equal(
+            profile.signal, np.r_[PROFILE_SIGNAL_V[retained], [3.0, 4.0, 7.0][second]]
+        )
+    with xr.open_dataset(
+        fragment, group="laser.profile_1030", engine="h5netcdf"
+    ) as missing:
+        assert missing.status.values.tolist() == ["missing"] * 4
+        assert missing.sizes["sample"] == missing.sizes["candidate"] == 0
+        assert missing.sizes["matched_trigger_id"] == 0
+    with xr.open_dataarray(
+        fragment, group=".preview/laser.profile_515", engine="h5netcdf"
+    ) as preview:
+        assert preview.time.attrs["units"] == "ns"
+        assert preview.attrs["units"] == "V"
+        np.testing.assert_array_equal(preview.time, PROFILE_TIME_NS[retained])
+        np.testing.assert_array_equal(preview, PROFILE_SIGNAL_V[retained])
+
+
+def test_dipole_context_without_triggers_writes_no_laser_data(laser_context, tmp_path):
+    ctx, instances, profile_calls, _ = laser_context
+    results = ctx.execute(_LaserRun(), 13, 6659, {})
+    assert len(instances) == 1
+    assert not profile_calls
+    fragment = results.save(tmp_path, 6659, 13)
+    with h5py.File(fragment) as stored:
+        assert not any(name.startswith("laser.") for name in stored)
+
+
+def test_dipole_context_rejects_fixed_windows_with_full_profiles():
+    with pytest.raises(ValueError, match="Fixed profile windows require crop_profiles"):
+        _context("""
+from hed_6659.damnit import DiPOLE
+
+laser = DiPOLE(crop_profiles=False, profile_515_window_ns=(0, 20))
+""")

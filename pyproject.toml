@@ -15,6 +15,7 @@ dependencies = [
     "euxfel-extra",
     "extra-data",
     "fabio",
+    "filelock>=3.12",
     "h5py",
     "h5netcdf",
     "hexrd @ git+https://github.com/HEXRD/hexrd.git@master",
@@ -28,6 +29,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+damnit = [
+    "damnit>=0.4.1",
+    "xmarks>=0.2.0",
+]
 dev = [
     "isort",
     "pytest",
