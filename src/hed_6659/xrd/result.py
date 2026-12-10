@@ -23,6 +23,7 @@ class XRDResult:
     The projected image uses NaN for missing coverage. The lineout carries
     q (Å⁻¹), intensity and sigma. Cake rows follow azimuth (degrees) and
     columns follow q (Å⁻¹). Partial results retain available panel frames.
+    Live partial results can precede geometry loading and then have no PONI.
     """
 
     proposal: int
@@ -31,7 +32,7 @@ class XRDResult:
     kind: str
     sample: str
     panels: dict[str, PanelFrame]
-    poni: PoniFile
+    poni: PoniFile | None
     projected: np.ndarray | None = None
     lineout: Integrate1dResult | None = None
     cake: Integrate2dResult | None = None

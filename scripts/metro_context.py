@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Live HED streak-camera, DiPOLE, and VISAR breakout views.
+"""Live HED streak-camera, DiPOLE, VISAR breakout and VAREX XRD views.
 
-Set proposal to 6659 for the older KEPLER2 setup. To replay a single run,
-set camera_channel = 'daqOutput' and replay_run to the recorded run number.
+Set proposal to 6659 for the KEPLER2 and two-detector VAREX setup. To replay
+a single run, set camera_channel = 'daqOutput' and replay_run to its number.
 For example, replay_run = 390 with proposal = 11658 can be run with
 `extra-metropc-run scripts/metro_context.py --proposal 11658 390`.
 Live processing uses the DAQ run number to keep references inside each run.
@@ -15,6 +15,25 @@ The Metro event that publishes a shot can follow the physical trigger by
 several trains. Read triggerTrainId and trainIdOffset for shot provenance.
 VISAR/breakout and VISAR/shockTimes update when a shock is confirmed. Use
 shotSummary to check a trigger with missing or ambiguous evidence.
+
+On proposal 6659, VAREX/preshot and VAREX/shot show dark-corrected native
+detector images, the virtual-detector projection, the q/azimuth cake and
+the q lineout (intensity, count and sigma). VAREX/shockFraction fits the shot
+against the preceding preshot. VAREX/scaledPreshot and VAREX/difference give
+the fitted contribution and signed residual. Live integration runs in the
+background. Use each role's runNumber and trainId to identify its exposure
+when the result arrives. Each detector uses up to 30 earlier dark frames in
+the current run. An early exposure can therefore differ from an offline
+analysis that includes later dark frames. File replay keeps queued reducer
+outputs when an integration takes longer than Metro's live transfer deadline.
+
+For r1111, the first 200 trains contain both VAREX exposures and all the
+streak-camera controls. Metro 1.5.1's file reader requires those controls
+on each selected train. Set proposal = 6659, replay_run = 1111 and
+camera_channel = 'daqOutput', then run:
+    extra-metropc-run scripts/metro_context.py --proposal 6659 1111 \
+        --raw-only --by-index :200 --rate 2.5 --pool 2 --readahead 1 --procahead 1
+The Metro 1.5.1 file reader needs a following train to dispatch an exposure.
 """
 
 # Metro injects its context decorator into this script.
@@ -49,6 +68,10 @@ streak_views(
 if proposal == 11658:
     ProfileScope(515)
     ProfileScope(1030)
+elif proposal == 6659:
+    from hed_6659.metro.xrd import VAREX
+
+    VAREX(calibration[proposal], replay_run=replay_run)
 
 
 @View.Scalar(name="triggerFEL")

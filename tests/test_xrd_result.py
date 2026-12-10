@@ -41,7 +41,7 @@ def test_read_once_export_and_reintegrate(monkeypatch, tmp_path):
     result = processor.analyze_train(8)
     write_xrd_result(result, tmp_path)
 
-    (oriented,) = processor.projection.project.call_args.args
+    (oriented,) = processor.geometry.projection.project.call_args.args
     for name, rotation in (("VAREX1", 1), ("VAREX2", 3)):
         panels[name].frame.assert_called_once_with(8)
         native = panels[name].frame.return_value
@@ -75,7 +75,7 @@ def test_read_once_export_and_reintegrate(monkeypatch, tmp_path):
     panels["VAREX2"].status.return_value = "missing_frame"
     partial = processor.analyze_train(8)
     assert partial.lineout is partial.cake is partial.projected is None
-    assert processor.projection.project.call_count == 1
+    assert processor.geometry.projection.project.call_count == 1
     write_xrd_result(partial, tmp_path)
     assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith(".")) == [
         "VAREX.poni",

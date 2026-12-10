@@ -6,15 +6,21 @@ context.py and set `proposal` below to match the database. Choosing 6659
 enables two-panel VAREX diffraction analysis and the KEPLER cameras. Its
 calibration TOML supplies both HEXRD geometries and the virtual detector PONI.
 
-On 6659, `varex.panel1`, `varex.panel2` and `varex.projection` hold
-dark-subtracted images in counts indexed by (trainId, y, x). Projection gaps
-are NaN. `varex.lineout` gives intensity and sigma in counts versus q in Å⁻¹.
-`varex.cake` stores intensity on (trainId, azimuth, q), with azimuth in
-degrees. Both integrations include the contributing pixel count per bin.
-`varex.selection` records panel availability and dark train IDs for each
-shot or preshot. `varex.shock_fraction` pairs each successful shot fit with
-its preshot_train_id. The table shows the first available shot lineout,
-or the first preshot lineout for runs with preshots alone.
+On 6659, VAREX has at most one shot per run. Each detector has a preshot
+and a shot column with its dark-subtracted 2D image. Cake preshot and
+Cake shot show the two detectors integrated on azimuth (degrees) and q
+(Å⁻¹), with the contributing pixel count stored on the intensity array.
+The preshot image columns use the latest FEL-only train preceding the shot,
+or the latest preshot when there is no shot. Unavailable images leave empty cells.
+
+The projected image and azimuthal lineout retain all available exposures.
+Select them by labels such as "shot (tid=2182275900)". The lineout Plotly
+preview compares intensity, contributing pixel count and sigma against q.
+The shock-fraction preview overlays the shot and scaled preshot, with their
+signed difference below. The legend shows the fitted multiplier and lets
+you toggle the unscaled preshot. Download either cell's xarray Dataset to
+access the numerical values. Frame selection records the physical train
+IDs, panel availability and dark frames.
 
 The Shot cell stores each selected frame as a calibrated 2D DataArray with
 its own FEL, shock breakout and laser annotations where available. When a

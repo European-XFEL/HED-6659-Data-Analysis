@@ -66,93 +66,190 @@ def _measurement(train_id, kind, scale):
     )
 
 
-def test_damnit_varex_saves_products_and_fits_once_per_train(
-    context, monkeypatch, tmp_path
-):
-    results = {
-        train_id: _measurement(train_id, kind, scale)
-        for train_id, kind, scale in (
-            (100, "preshot", 1.0),
-            (110, "shot", 0.5),
-            (120, "shot", 0.7),
-            (130, "preshot", None),
-            (140, "shot", 0.1),
-        )
-    }
+def _execute(context, monkeypatch, *results):
+    measurements = {r.train_id: r for r in results}
     processor = Mock()
-    processor.trains = {tid: result.kind for tid, result in results.items()}
-    processor.analyze_train.side_effect = results.__getitem__
-    build = Mock(return_value=processor)
-    monkeypatch.setattr(xrd, "_processor", build)
+    processor.trains = {r.train_id: r.kind for r in results}
+    processor.analyze_train.side_effect = measurements.__getitem__
+    monkeypatch.setattr(xrd, "_processor", lambda run, file: processor)
     monkeypatch.setattr(xrd, "shot_trains", lambda run: list(processor.trains.items()))
     run = SimpleNamespace(instrument_sources={"HED_EXP_VAREX/CAM/1:daqOutput"})
-    computed = context.execute(run, 12, 6659, {})
+    return context.execute(run, 12, 6659, {}), processor
+
+
+def _label(result):
+    return f"{result.kind} (tid={result.train_id})"
+
+
+def test_varex_shot_and_preshot_columns(context, monkeypatch, tmp_path):
+    preshot = _measurement(100, "preshot", 1.0)
+    shot = _measurement(110, "shot", 0.6)
+    # Avoid a perfect rescaling so that the residual visibly retains both signs.
+    shot.lineout.intensity[:] = [1.3, 2.5, 0.7]
+    results = [preshot, shot]
+    computed, processor = _execute(context, monkeypatch, *results)
     assert not computed.errors
-    build.assert_called_once()
-    assert processor.analyze_train.call_args_list == [call(tid) for tid in results]
+    assert processor.analyze_train.call_args_list == [call(100), call(110)]
     fragment = computed.save(tmp_path, 6659, 12)
+    columns = context.vars_to_dict()
 
-    with h5py.File(fragment) as stored:
-        summary = stored[".reduced/detector.lineout"]
-        assert summary.attrs["summary_type"] == "trendline"
-        np.testing.assert_array_equal(summary[0], results[110].lineout.radial)
-        np.testing.assert_array_equal(summary[1], results[110].lineout.intensity)
-
-    complete = [100, 110, 120, 140]
-    for variable, product, tids in (
-        ("panel1", lambda r: r.panels["VAREX1"].image, list(results)),
-        ("panel2", lambda r: r.panels["VAREX2"].image, complete),
-        ("projection", lambda r: r.projected, complete),
-    ):
-        with xr.open_dataarray(
-            fragment, engine="h5netcdf", group=f"detector.{variable}"
-        ) as stored:
-            assert stored.dims == ("trainId", "y", "x")
-            assert stored.trainId.values.tolist() == tids
-            assert stored.kind.values.tolist() == [results[tid].kind for tid in tids]
-            assert stored["sample"].values.tolist() == [
-                results[tid].sample for tid in tids
-            ]
-            for tid in tids:
-                np.testing.assert_array_equal(
-                    stored.sel(trainId=tid), product(results[tid])
-                )
-
-    for variable, dims, fields in (
-        ("lineout", ("trainId", "q"), ("intensity", "sigma", "count")),
-        ("cake", ("trainId", "azimuth", "q"), ("intensity", "count")),
-    ):
-        with xr.open_dataset(
-            fragment, engine="h5netcdf", group=f"detector.{variable}"
-        ) as stored:
-            assert stored.trainId.values.tolist() == complete
-            assert stored.intensity.attrs["units"] == "counts"
-            np.testing.assert_array_equal(stored.q, results[110].lineout.radial)
-            if variable == "cake":
-                np.testing.assert_array_equal(
-                    stored.azimuth, results[110].cake.azimuthal
-                )
-            for tid in complete:
-                for field in fields:
-                    assert stored[field].dims == dims
-                    np.testing.assert_array_equal(
-                        stored[field].sel(trainId=tid),
-                        getattr(getattr(results[tid], variable), field),
-                    )
+    for result in results:
+        for i in (1, 2):
+            name = f"detector.varex{i}_{result.kind}"
+            assert columns[name]["title"] == f"VAREX XRD/VAREX {i} {result.kind}"
+            with xr.open_dataarray(fragment, engine="h5netcdf", group=name) as image:
+                assert image.dims == ("y", "x")
+                assert image.exposure.item() == _label(result)
+                assert image.train_id.item() == result.train_id
+                np.testing.assert_array_equal(image, result.panels[f"VAREX{i}"].image)
+        name = f"detector.cake_{result.kind}"
+        assert columns[name]["title"] == f"VAREX XRD/Cake {result.kind}"
+        with xr.open_dataarray(fragment, engine="h5netcdf", group=name) as cake:
+            assert cake.dims == ("azimuth", "q")
+            assert cake.exposure.item() == _label(result)
+            assert cake.q.attrs["units"] == "Å⁻¹"
+            assert cake.azimuth.attrs["units"] == "degree"
+            np.testing.assert_array_equal(cake.q, result.cake.radial)
+            np.testing.assert_array_equal(cake.azimuth, result.cake.azimuthal)
+            np.testing.assert_array_equal(cake, result.cake.intensity)
+            np.testing.assert_array_equal(cake["count"], result.cake.count)
 
     with xr.open_dataarray(
+        fragment, engine="h5netcdf", group="detector.projection"
+    ) as images:
+        assert images.dims == ("exposure", "y", "x")
+        for result in results:
+            np.testing.assert_array_equal(
+                images.sel(exposure=_label(result)), result.projected
+            )
+    with xr.open_dataset(
+        fragment, engine="h5netcdf", group="detector.lineout"
+    ) as curves:
+        assert curves.exposure.values.tolist() == [_label(result) for result in results]
+        assert curves.train_id.values.tolist() == [100, 110]
+        assert curves.kind.values.tolist() == ["preshot", "shot"]
+        assert curves["sample"].values.tolist() == ["foil-100", "foil-110"]
+        np.testing.assert_array_equal(curves.q, shot.lineout.radial)
+        for field in ("intensity", "count", "sigma"):
+            assert curves[field].dims == ("exposure", "q")
+            for result in results:
+                np.testing.assert_array_equal(
+                    curves[field].sel(exposure=_label(result)),
+                    getattr(result.lineout, field),
+                )
+
+    with xr.open_dataset(
         fragment, engine="h5netcdf", group="detector.shock_fraction"
     ) as fitted:
-        assert fitted.trainId.values.tolist() == [110, 120]
-        assert fitted.preshot_train_id.values.tolist() == [100, 100]
-        np.testing.assert_allclose(fitted.values, [0.5, 0.7], atol=2e-4)
+        fraction = fitted.shock_fraction.item()
+        assert 0 < fraction < 1
+        assert fitted.attrs["shot_train_id"] == 110
+        assert fitted.attrs["preshot_train_id"] == 100
+        expected = {
+            "shot": shot.lineout.intensity,
+            "preshot": preshot.lineout.intensity,
+            "scaled_preshot": fraction * preshot.lineout.intensity,
+            "difference": shot.lineout.intensity - fraction * preshot.lineout.intensity,
+        }
+        for field, values in expected.items():
+            np.testing.assert_array_equal(fitted[field], values)
+
     with h5py.File(fragment) as stored:
         selection = json.loads(stored["detector.selection/data"].asstr()[()])
-    assert [entry["train_id"] for entry in selection] == list(results)
-    partial = selection[3]
-    assert partial["kind"] == "preshot" and partial["sample"] == "foil-130"
-    assert partial["panels"]["VAREX2"]["status"] == "missing_frame"
-    assert partial["panels"]["VAREX1"]["dark_train_ids"] == [1, 2]
+        assert [row["train_id"] for row in selection] == [100, 110]
+        assert selection[0]["panels"]["VAREX1"]["dark_train_ids"] == [1, 2]
+        assert stored[".reduced/detector.shock_fraction"][()] == fraction
+
+        # Inspect the Plotly JSON DAMNIT will actually hand to the viewer.
+        preview = json.loads(stored[".preview/detector.lineout"][()].tobytes())
+        assert len(preview["data"]) == 6
+        for trace, (result, field) in zip(
+            preview["data"],
+            [(r, f) for r in results for f in ("intensity", "count", "sigma")],
+            strict=True,
+        ):
+            assert trace["name"] == _label(result)
+            np.testing.assert_array_equal(trace["x"], result.lineout.radial)
+            np.testing.assert_array_equal(trace["y"], getattr(result.lineout, field))
+
+        traces = json.loads(stored[".preview/detector.shock_fraction"][()].tobytes())[
+            "data"
+        ]
+        assert len(traces) == 4
+        for trace, values in zip(traces, expected.values(), strict=True):
+            np.testing.assert_array_equal(trace["x"], shot.lineout.radial)
+            np.testing.assert_array_equal(trace["y"], values)
+        assert [trace["name"] for trace in traces] == [
+            "shot (tid=110)",
+            "unscaled preshot (tid=100)",
+            f"{fraction:.6f} × preshot (tid=100)",
+            "shot − scaled preshot",
+        ]
+        assert [trace["visible"] for trace in traces] == [True, "legendonly", True, True]
+        assert [trace["yaxis"] for trace in traces] == ["y", "y", "y", "y2"]
+
+
+def test_preshot_columns_follow_the_fitted_exposure(context, monkeypatch):
+    earlier = _measurement(100, "preshot", 2.0)
+    preshot = _measurement(105, "preshot", 1.0)
+    shot = _measurement(110, "shot", 0.7)
+    later = _measurement(120, "preshot", 0.5)
+    results, _ = _execute(context, monkeypatch, earlier, preshot, shot, later)
+    assert not results.errors
+    assert results.cells["detector.varex1_preshot"].data.train_id.item() == 105
+    assert results.cells["detector.cake_preshot"].data.train_id.item() == 105
+    assert (
+        results.cells["detector.shock_fraction"].data.attrs["preshot_train_id"] == 105
+    )
+    assert results.cells["detector.lineout"].data.train_id.values.tolist() == [
+        100,
+        105,
+        110,
+        120,
+    ]
+
+
+def test_partial_preshot_cannot_be_replaced_by_an_older_fit(context, monkeypatch):
+    earlier = _measurement(90, "preshot", 1.0)
+    missing = _measurement(100, "preshot", None)
+    shot = _measurement(110, "shot", 0.6)
+    results, _ = _execute(context, monkeypatch, earlier, missing, shot)
+    assert not results.errors
+    assert results.cells["detector.varex1_preshot"].data.train_id.item() == 100
+    for name in ("varex2_preshot", "cake_preshot", "shock_fraction"):
+        assert results.cells[f"detector.{name}"].data is None
+    selection = json.loads(results.cells["detector.selection"].data)
+    assert selection[1]["panels"]["VAREX2"]["status"] == "missing_frame"
+
+
+@pytest.mark.parametrize("kind", ["shot", "preshot"])
+def test_unpaired_run_has_only_recorded_role(context, monkeypatch, kind):
+    result = _measurement(120, kind, 1.0)
+    measurements = (
+        [_measurement(100, kind, 0.5), result] if kind == "preshot" else [result]
+    )
+    computed, _ = _execute(context, monkeypatch, *measurements)
+    assert not computed.errors
+    other = "shot" if kind == "preshot" else "preshot"
+    for name in ("varex1", "varex2", "cake"):
+        assert computed.cells[f"detector.{name}_{kind}"].data.train_id.item() == 120
+        assert computed.cells[f"detector.{name}_{other}"].data is None
+    assert computed.cells["detector.shock_fraction"].data is None
+
+
+def test_ambiguous_second_shot_is_reported(context, monkeypatch):
+    computed, _ = _execute(
+        context,
+        monkeypatch,
+        _measurement(110, "shot", 0.6),
+        _measurement(120, "shot", 0.7),
+    )
+    assert computed.errors
+    assert not any(
+        cell.data is not None
+        for name, cell in computed.cells.items()
+        if name.startswith("detector.varex")
+    )
 
 
 @pytest.mark.parametrize(

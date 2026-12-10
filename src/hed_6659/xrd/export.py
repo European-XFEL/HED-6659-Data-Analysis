@@ -107,8 +107,9 @@ def _write_products(result, directory):
         else:
             Image.fromarray(panel.image).save(directory / filename)
 
-    with (directory / "VAREX.poni").open("w") as stream:
-        result.poni.write(stream)
+    if result.poni is not None:
+        with (directory / "VAREX.poni").open("w") as stream:
+            result.poni.write(stream)
     _write_h5(result, directory / f"VAREX_{suffix}.h5")
     image = f"VAREX_{suffix}.tiff"
     lineout = f"azimuthal_integration_{suffix}.txt"
