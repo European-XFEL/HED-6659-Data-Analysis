@@ -282,13 +282,13 @@ class VISAR:
             steps = tuple((size + 511) // 512 for size in frame.image.shape)
             return Cell(references, preview=_frame_image(frame, steps=steps))
 
-    @Variable(title="Sweep time")
+    @Variable(title="Sweep/time")
     def sweep_time(self, run, analysis: "self#analysis"):
         if analysis.dataset.sizes["trainId"]:
             analysis.sweep_time()
             return analysis.dataset["Sweep time"]
 
-    @Variable(title="Sweep delay", units="ns")
+    @Variable(title="Sweep/delay", units="ns")
     def sweep_delay(self, run, analysis: "self#analysis"):
         """Calibrated delays with the first finite shot as the table value."""
         if analysis.dataset.sizes["trainId"]:
@@ -316,14 +316,10 @@ class VISAR:
 
     @Variable(title="Shock times", units="ns")
     def shocks(self, run, analysis: "self#analysis"):
+        """Store all shot shocks and summarize the first available breakout."""
         values = self._shot_shocks(analysis)
         if values is not None:
-            count = np.count_nonzero(np.isfinite(values.values))
-            return Cell(values, summary_value=f"{count} confirmed")
-
-    @Variable(title="Breakout time", units="ns")
-    def breakout_time(self, run, analysis: "self#analysis"):
-        """First confirmed shock time for each shot, in nanoseconds."""
-        values = self._shot_shocks(analysis)
-        if values is not None:
-            return _quantity_cell(values.isel({"Shock time": 0}, drop=True))
+            first_shocks = values.isel({"Shock time": 0}).values
+            finite = first_shocks[np.isfinite(first_shocks)]
+            if finite.size:
+                return Cell(values, summary_value=finite[0])

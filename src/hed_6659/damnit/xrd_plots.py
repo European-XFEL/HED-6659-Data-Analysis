@@ -3,7 +3,6 @@
 from itertools import cycle
 
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 _Q_AXIS = "Scattering vector q [Å⁻¹]"
 _SHOT = "#1f77b4"
@@ -11,88 +10,97 @@ _PRESHOT = "#e67e22"
 
 
 def lineout_preview(curves):
-    """Compare every exposure on shared q axes with a separate scale per quantity."""
+    """Compare exposures against q using one selectable quantity at a time."""
+    has_fit = "scaled_preshot" in curves
     fields = (
-        ("intensity", "Intensity [counts]"),
-        ("count", "Contributing pixels"),
-        ("sigma", "Sigma [counts]"),
+        ("intensity", "Intensity", "Intensity [counts]"),
+        ("sigma", "Sigma", "Sigma [counts]"),
+        ("count", "Contributing pixels", "Contributing pixels"),
     )
-    fig = make_subplots(
-        rows=3,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[0.5, 0.25, 0.25],
-        vertical_spacing=0.05,
-    )
+    fitted_preshot = None
+    if has_fit:
+        fitted_preshot = f"preshot (tid={curves.attrs['preshot_train_id']})"
+    fig = go.Figure()
+    trace_fields = []
     preshot_colors = cycle((_PRESHOT, "#009e73", "#aa4499", "#756bb1"))
     q = curves.q.values.tolist()
     for label in curves.exposure.values.tolist():
         curve = curves.sel(exposure=label)
         is_shot = curve.kind.item() == "shot"
         color = _SHOT if is_shot else next(preshot_colors)
-        for row, (field, _) in enumerate(fields, start=1):
+        for field, _, _ in fields:
+            is_intensity = field == "intensity"
+            is_unscaled = label == fitted_preshot and is_intensity
             fig.add_trace(
                 go.Scatter(
                     x=q,
                     y=curve[field].values.tolist(),
                     mode="lines",
-                    name=label,
-                    line={"color": color, "dash": "solid" if is_shot else "dash"},
-                    legendgroup=label,
-                    showlegend=row == 1,
-                ),
-                row=row,
-                col=1,
+                    name=f"unscaled {label}" if is_unscaled else label,
+                    line={
+                        "color": "#777777" if is_unscaled else color,
+                        "dash": "dot" if is_unscaled else "solid" if is_shot else "dash",
+                    },
+                    visible="legendonly" if is_unscaled else is_intensity,
+                )
             )
-    for row, (_, title) in enumerate(fields, start=1):
-        fig.update_yaxes(title_text=title, row=row, col=1)
-    fig.update_xaxes(title_text=_Q_AXIS, row=3, col=1)
-    fig.update_layout(title="Azimuthal lineouts", hovermode="x unified")
-    return fig
-
-
-def shock_fraction_preview(fit):
-    """Compare the shot with its scaled preshot, with the raw preshot selectable."""
-    shot = f"shot (tid={fit.attrs['shot_train_id']})"
-    preshot = f"preshot (tid={fit.attrs['preshot_train_id']})"
-    multiplier = fit.shock_fraction.item()
-    fig = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[2, 1],
-        vertical_spacing=0.06,
-    )
-    q = fit.q.values.tolist()
-    for field, name, color, dash, row in (
-        ("shot", shot, _SHOT, "solid", 1),
-        ("preshot", f"unscaled {preshot}", "#777777", "dot", 1),
-        ("scaled_preshot", f"{multiplier:.6f} × {preshot}", _PRESHOT, "dash", 1),
-        ("difference", "shot − scaled preshot", _SHOT, "solid", 2),
-    ):
+            trace_fields.append(field)
+    if has_fit:
+        multiplier = curves.attrs["shock_fraction"]
         fig.add_trace(
             go.Scatter(
                 x=q,
-                y=fit[field].values.tolist(),
+                y=curves.scaled_preshot.values.tolist(),
                 mode="lines",
-                name=name,
-                visible="legendonly" if field == "preshot" else True,
-                line={"color": color, "dash": dash},
-            ),
-            row=row,
-            col=1,
+                name=f"{multiplier:.6f} × {fitted_preshot}",
+                line={"color": _PRESHOT, "dash": "dash"},
+                visible=True,
+            )
         )
-    fig.update_yaxes(title_text="Intensity [counts]", row=1, col=1)
-    fig.update_yaxes(
-        title_text="Difference [counts]",
-        zeroline=True,
-        zerolinecolor="#888888",
-        row=2,
-        col=1,
-    )
-    fig.update_xaxes(title_text=_Q_AXIS, row=2, col=1)
+        fig.add_trace(
+            go.Scatter(
+                x=q,
+                y=curves.difference.values.tolist(),
+                mode="lines",
+                name="shot − scaled preshot",
+                line={"color": _SHOT, "dash": "dashdot"},
+                visible=True,
+            )
+        )
+        trace_fields.extend(("intensity", "intensity"))
+    default_visibility = [trace.visible for trace in fig.data]
     fig.update_layout(
-        title=f"Shock fraction = {multiplier:.4f}",
+        title="Azimuthal lineouts",
+        xaxis_title=_Q_AXIS,
+        yaxis_title=fields[0][2],
         hovermode="x unified",
+        margin={"t": 105},
+        updatemenus=[
+            {
+                "type": "dropdown",
+                "active": 0,
+                "x": 0,
+                "xanchor": "left",
+                "y": 1,
+                "yanchor": "bottom",
+                "buttons": [
+                    {
+                        "label": label,
+                        "method": "update",
+                        "args": [
+                            {
+                                "visible": (
+                                    default_visibility
+                                    if field == "intensity"
+                                    else [kind == field for kind in trace_fields]
+                                )
+                            },
+                            {"yaxis.title.text": title, "yaxis.autorange": True},
+                        ],
+                    }
+                    for field, label, title in fields
+                ],
+            }
+        ],
     )
     return fig

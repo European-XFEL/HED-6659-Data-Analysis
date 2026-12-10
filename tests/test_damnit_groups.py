@@ -154,7 +154,7 @@ from hed_6659.damnit import VISAR
 from hed_6659.visar import OffsetWindow
 
 first = VISAR(
-    camera="KEPLER1", calibration_file="KEPLER1.toml",
+    title="KEPLER 1", camera="KEPLER1", calibration_file="KEPLER1.toml",
     camera_windows={"KEPLER1": [OffsetWindow(3, 3)]},
 )
 second = VISAR(
@@ -170,11 +170,13 @@ second = VISAR(
         "sweep_delay",
         "sensitivity",
         "shocks",
-        "breakout_time",
     )
-    assert set(ctx.vars_to_dict()) == {
+    columns = ctx.vars_to_dict()
+    assert set(columns) == {
         f"{instance}.{var}" for instance in ("first", "second") for var in public
     }
+    assert columns["first.sweep_time"]["title"] == "KEPLER 1/Sweep/time"
+    assert columns["first.sweep_delay"]["title"] == "KEPLER 1/Sweep/delay"
 
     results = ctx.execute(_CameraRun(1, "KEPLER1", "VISAR_1w"), 1, 6659, {})
     assert not results.errors
@@ -217,9 +219,13 @@ second = VISAR(
     shocks = _values(results, "first.shocks")
     assert shocks.trainId.values.tolist() == [103, 123]
     np.testing.assert_allclose(shocks, [[3.5, 5.0], [np.nan, np.nan]])
-    np.testing.assert_allclose(_values(results, "first.breakout_time"), [3.5, np.nan])
+    assert results.cells["first.shocks"].get_summary() == 3.5
 
     fragment = results.save(tmp_path, 6659, 1)
+    with xr.open_dataarray(
+        fragment, group="first.shocks", engine="h5netcdf", decode_timedelta=False
+    ) as stored:
+        xr.testing.assert_identical(stored, shocks)
     with xr.open_dataset(
         fragment, group="first.shot", engine="h5netcdf", decode_timedelta=False
     ) as stored:
@@ -230,6 +236,8 @@ second = VISAR(
         assert _marks(stored.shot_123) == other_marks
     with h5py.File(fragment) as stored:
         assert ".preview/first.shot" not in stored
+        assert stored[".reduced/first.shocks"][()] == 3.5
+        assert "first.breakout_time" not in stored
     with xr.open_dataarray(
         fragment, group=".preview/first.reference", engine="h5netcdf"
     ) as reference:

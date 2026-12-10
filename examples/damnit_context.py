@@ -13,24 +13,29 @@ Cake shot show the two detectors integrated on azimuth (degrees) and q
 The preshot image columns use the latest FEL-only train preceding the shot,
 or the latest preshot when there is no shot. Unavailable images leave empty cells.
 
-The projected image and azimuthal lineout retain all available exposures.
-Select them by labels such as "shot (tid=2182275900)". The lineout Plotly
-preview compares intensity, contributing pixel count and sigma against q.
-The shock-fraction preview overlays the shot and scaled preshot, with their
-signed difference below. The legend shows the fitted multiplier and lets
-you toggle the unscaled preshot. Download either cell's xarray Dataset to
-access the numerical values. Frame selection records the physical train
-IDs, panel availability and dark frames.
+The Projection and lineout cells retain all available exposures.
+The projected-image thumbnail uses the shot or the latest usable preshot,
+cropped to the detector coverage. The lineout dropdown selects intensity
+(the default), sigma or contributing pixels against q. When a fit is
+available, Intensity shows the shot, scaled preshot and signed difference.
+The legend shows the fitted multiplier and lets you toggle individual
+traces. The Shock fraction column shows the multiplier.
+
+Download XRD/Dataset as NetCDF for the processed VAREX images, projections,
+cakes, lineouts and fit in one file. It includes every exposure, its train
+ID and sample, panel status, dark train IDs and calibration metadata.
 
 The Shot cell stores each selected frame as a calibrated 2D DataArray with
 its own FEL, shock breakout and laser annotations where available. When a
 run has multiple shots, the cell holds one named array per recorded camera
-train ID. Use the trigger_train_id coordinate (or the per-array attribute
-for multiple shots) to join triggered frames to DiPOLE data. The field is
-absent when the shutter alone selected the frames. The profile cells retain
-the association status for each trigger and use the native time axes. The
-waveforms are cropped around detected pulses by default and record the
-retained sample range. Set crop_profiles=False in DiPOLE to save full captures.
+train ID. Shock times saves all confirmed shock times and shows the first
+available breakout in the table. Use the trigger_train_id coordinate (or
+the per-array attribute for multiple shots) to join triggered frames to
+DiPOLE data. The field is absent when the shutter alone selected the frames.
+The profile cells retain the association status for each trigger and use the
+native time axes. Waveforms are cropped around detected pulses by default
+and record the retained sample range. Set crop_profiles=False in DiPOLE to
+save full captures.
 Set profile_515_window_ns or profile_1030_window_ns to a pair of bounds in ns
 on the scope's native time axis to save a fixed window for that scope.
 
@@ -49,7 +54,7 @@ if proposal == 6659:
     calibration = Path(
         "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml"
     )
-    varex = VAREX(title="VAREX XRD", calibration_file=calibration)
+    varex = VAREX(title="XRD", calibration_file=calibration)
     kepler1 = VISAR(title="KEPLER 1", camera="KEPLER1", calibration_file=calibration)
     kepler2 = VISAR(title="KEPLER 2", camera="KEPLER2", calibration_file=calibration)
 elif proposal == 11658:
