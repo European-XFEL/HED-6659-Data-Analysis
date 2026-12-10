@@ -195,6 +195,8 @@ second = VISAR(
     marks = _marks(first)
     assert (marks["fel"]["coord"], marks["fel"]["value"]) == ("Time_103", 4.0)
     assert (marks["breakout"]["coord"], marks["breakout"]["value"]) == ("Time_103", 3.5)
+    assert marks["fel"].get("label_style", {}).get("offset", [4, -4]) == [4, -4]
+    assert marks["breakout"]["label_style"]["offset"] == [4, -22]
     assert marks["breakout_delta"]["label"] == "Δt (breakout − FEL) -0.500 ns"
     assert marks["dipole_energy"]["label"] == "DiPOLE energy 33.25 J"
     assert marks["dipole_delay"]["label"] == "DiPOLE delay -8.25 ns"
@@ -289,6 +291,70 @@ camera = VISAR(camera={camera!r}, calibration_file="unused.toml")
         assert _marks(stored) == marks
     with h5py.File(fragment) as stored:
         assert ".preview/camera.shot" not in stored
+
+
+@pytest.mark.parametrize("blank", [False, True])
+def test_kepler_context_saves_shared_roi_and_original_axes(monkeypatch, tmp_path, blank):
+    run = _CameraRun(1, "KEPLER2")
+    camera = _Camera(run, "KEPLER2", 3)
+    camera.dataset = camera.dataset.pad({"dim_0": (1, 2), "dim_1": (2, 1)})
+    images = camera.dataset.image.fillna(0).astype(np.int16)
+    images.values[0, 3, 4] = 4  # Extend the ROI in the reference.
+    images.values[2, 1, 1] = -2  # Extend it in the second shot.
+    camera.dataset["image"] = xr.zeros_like(images) if blank else images
+    camera.dataset = camera.dataset.assign_coords(
+        time_axis=(
+            ("trainId", "dim_1"),
+            [np.arange(6), np.arange(6) + 1, np.full(6, np.nan)],
+            {"units": "ns"},
+        ),
+        space_axis=(
+            ("trainId", "dim_0"),
+            [np.arange(5) * 2] * 3,
+            {"units": "um"},
+        ),
+    )
+    original = camera.dataset.image.copy(deep=True)
+    monkeypatch.setattr(visar_group, "build_visar", lambda *args, **kwargs: camera)
+    ctx = _context("""
+from hed_6659.damnit import VISAR
+
+camera = VISAR(camera="KEPLER2", calibration_file="unused.toml")
+""")
+    results = ctx.execute(run, 1, 6659, {})
+    assert not results.errors
+    rows, columns = (slice(0, 5), slice(0, 6)) if blank else (slice(1, 4), slice(1, 5))
+    roi = {
+        "roi_row_start": rows.start,
+        "roi_row_stop": rows.stop,
+        "roi_column_start": columns.start,
+        "roi_column_stop": columns.stop,
+    }
+
+    fragment = results.save(tmp_path, 6659, 1)
+    with (
+        xr.open_dataset(fragment, group="camera.shot", engine="h5netcdf") as shots,
+        xr.open_dataset(fragment, group="camera.reference", engine="h5netcdf") as refs,
+        xr.open_dataarray(
+            fragment, group=".preview/camera.reference", engine="h5netcdf"
+        ) as preview,
+    ):
+        for array in (shots.shot_103, shots.shot_123, refs.image, preview):
+            assert {key: array.attrs[key] for key in roi} == roi
+        np.testing.assert_array_equal(shots.shot_103, original.values[1, rows, columns])
+        np.testing.assert_array_equal(shots.shot_123, original.values[2, rows, columns])
+        np.testing.assert_array_equal(
+            shots.shot_103.Time_103, camera.dataset.time_axis.values[1, columns]
+        )
+        np.testing.assert_array_equal(
+            shots.shot_103.Space_103, camera.dataset.space_axis.values[1, rows]
+        )
+        np.testing.assert_array_equal(
+            shots.shot_123.camera_column_123, np.arange(6)[columns]
+        )
+        np.testing.assert_array_equal(refs.image[0], original.values[0, rows, columns])
+        np.testing.assert_array_equal(preview, refs.image[0])
+    xr.testing.assert_identical(camera.dataset.image, original)
 
 
 def test_visar_context_skips_an_absent_camera(monkeypatch, tmp_path):

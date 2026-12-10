@@ -14,25 +14,49 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 
 from hed_6659.visar import VISAR as build_visar
 from hed_6659.visar import VISAR_DEVICES, OffsetWindow
+from hed_6659.visar.devices import KEPLER_CAMERAS
+
+
+def _crop_kepler_frames(frames):
+    """Keep the shared nonzero extent in corrected row and column coordinates."""
+    images = frames.image
+    row, column = images.dims[-2:]
+    occupied = images.any("trainId")
+    indexers = {}
+    roi = {}
+    for axis, dim, other in (("row", row, column), ("column", column, row)):
+        occupied_indices = np.flatnonzero(occupied.any(other).values)
+        start, stop = 0, images.sizes[dim]
+        if occupied_indices.size:
+            start = int(occupied_indices[0])
+            stop = int(occupied_indices[-1]) + 1
+        indexers[dim] = slice(start, stop)
+        roi[f"roi_{axis}_start"] = start
+        roi[f"roi_{axis}_stop"] = stop
+
+    cropped = frames.isel(indexers).assign_attrs(roi)
+    cropped["image"] = cropped.image.assign_attrs(roi)
+    return cropped
 
 
 def _frame_image(frame, *, steps=(1, 1), suffix=""):
     axes = {}
     for axis, pixel_axis, size, step in zip(
-        ("Space", "Time"), ("camera_row", "camera_column"), frame.image.shape, steps
+        ("Space", "Time"), ("row", "column"), frame.image.shape, steps
     ):
         calibrated = frame[f"{axis.lower()}_axis"]
         if np.isfinite(calibrated.values).all():
             dim = axis + suffix
             axes[dim] = xr.Variable(dim, calibrated.values[::step], calibrated.attrs)
         else:
-            dim = pixel_axis + suffix
+            start = frame.image.attrs.get(f"roi_{pixel_axis}_start", 0)
+            dim = f"camera_{pixel_axis}{suffix}"
             axes[dim] = xr.Variable(
                 dim,
-                np.arange(0, size, step),
+                np.arange(start, start + size, step),
                 {
                     "units": "pixel",
-                    "long_name": pixel_axis.replace("_", " ").capitalize(),
+                    "long_name": f"Camera {pixel_axis}",
                 },
             )
     return xr.DataArray(
@@ -69,9 +93,10 @@ def _annotate_shot(image, quantities):
     marks = annotate(image)
     fel = quantities.fel.item()
     breakout = quantities.breakout.item()
+    has_fel = np.isfinite(fel)
     text = []
     if image[x].attrs["units"] == "ns":
-        if np.isfinite(fel):
+        if has_fel:
             marks.rule(
                 x,
                 fel,
@@ -86,11 +111,12 @@ def _annotate_shot(image, quantities):
                 breakout,
                 id="breakout",
                 label=f"Breakout {breakout:.3f} ns",
+                label_style={"offset": [4, -22]} if has_fel else None,
                 stroke_color="#FFEA4D",
                 stroke_dash="dashdot",
                 stroke_width=2,
             )
-            if np.isfinite(fel):
+            if has_fel:
                 text.append(
                     ("breakout_delta", f"Δt (breakout − FEL) {breakout - fel:+.3f} ns")
                 )
@@ -152,6 +178,11 @@ class VISAR:
     recorded train ID identifies each camera frame. For shots linked to a
     physical trigger, ``train_id_offset`` is the recorded ID minus
     ``trigger_train_id``.
+
+    KEPLER exports share a crop that retains the nonzero pixels across the
+    run's selected frames. The ``roi_row_start``, ``roi_row_stop``,
+    ``roi_column_start`` and ``roi_column_stop`` attributes give zero-based,
+    half-open bounds in the full corrected image.
     """
 
     camera: str
@@ -182,7 +213,10 @@ class VISAR:
 
     @Variable(transient=True)
     def frames(self, run, analysis: "self#analysis"):
-        return analysis.frame_data()
+        frames = analysis.frame_data()
+        if self.camera in KEPLER_CAMERAS and frames.sizes["trainId"]:
+            return _crop_kepler_frames(frames)
+        return frames
 
     @Variable(title="Frame selection")
     def selection(self, run, analysis: "self#analysis"):
@@ -192,7 +226,7 @@ class VISAR:
 
     @Variable(title="Shot")
     def shot(self, run, frames: "self#frames", analysis: "self#analysis"):
-        """Return full-resolution annotated images with calibrated axes.
+        """Return annotated images with calibrated axes at native pixel spacing.
 
         A single shot is a DataArray. For multiple shots, the Dataset holds one
         annotated image per recorded ID so each keeps its own axes and marks.
