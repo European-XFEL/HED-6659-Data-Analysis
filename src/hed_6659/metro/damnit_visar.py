@@ -8,6 +8,7 @@ from ..damnit.visar import (
     _crop_kepler_frames,
     _frame_image,
     _quantity_cell,
+    _shot_cell,
     _shot_image,
 )
 from ..visar.devices import KEPLER_CAMERAS
@@ -133,25 +134,24 @@ class _CameraCells:
 
     def _shot_cells(self):
         shot_ids = sorted(self.shots)
+        single = len(shot_ids) == 1
         images = {}
         max_shocks = max(len(shocks) for _, shocks in self.shots.values())
         times = np.full((len(shot_ids), max_shocks), np.nan)
         for index, tid in enumerate(shot_ids):
             frame, shocks = self.shots[tid]
             times[index, : len(shocks)] = shocks
-            image = frame.isel(trainId=0)
-            images[f"shot_{tid}"] = _shot_image(
-                image,
-                _shot_quantities(image.image.attrs, shocks),
-                separate_axes=len(shot_ids) > 1,
+            quantities = _shot_quantities(frame.image.attrs, shocks)
+            image = _shot_image(
+                frame.isel(trainId=0), quantities, separate_axes=not single
             )
-        cells = {
-            "shot": (
-                next(iter(images.values()))
-                if len(images) == 1
-                else Cell(xr.Dataset(images), summary_value=f"{len(images)} shots")
-            )
-        }
+            if single:
+                shot_cell = _shot_cell(image, quantities.fel.item())
+            else:
+                images[f"shot_{tid}"] = image
+        if not single:
+            shot_cell = Cell(xr.Dataset(images), summary_value=f"{len(images)} shots")
+        cells = {"shot": shot_cell}
         first_shocks = times[:, 0] if max_shocks else np.empty(0)
         confirmed = first_shocks[np.isfinite(first_shocks)]
         if confirmed.size:

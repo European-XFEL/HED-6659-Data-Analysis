@@ -16,6 +16,8 @@ from hed_6659.visar import VISAR as build_visar
 from hed_6659.visar import VISAR_DEVICES, OffsetWindow
 from hed_6659.visar.devices import KEPLER_CAMERAS
 
+_FEL_COLOR = "#E76AFF"
+
 
 def _crop_kepler_frames(frames):
     """Keep the shared nonzero extent in corrected row and column coordinates."""
@@ -102,7 +104,7 @@ def _annotate_shot(image, quantities):
                 fel,
                 id="fel",
                 label=f"FEL {fel:.3f} ns",
-                stroke_color="#E76AFF",
+                stroke_color=_FEL_COLOR,
                 stroke_width=2,
             )
         if np.isfinite(breakout):
@@ -159,6 +161,40 @@ def _shot_image(frame, quantities, *, separate_axes=False):
     image.attrs["recorded_train_id"] = recorded_id
     _annotate_shot(image, quantities)
     return image
+
+
+def _shot_cell(image, fel):
+    """Use a FEL-marked thumbnail for the table and keep the calibrated image."""
+    cell = Cell(image)
+    time = image[image.dims[1]]
+    if not time.size or time.attrs["units"] != "ns" or not np.isfinite(fel):
+        return cell
+
+    times = time.values
+    columns = np.arange(times.size)
+    if times[0] > times[-1]:
+        times = times[::-1]
+        columns = columns[::-1]
+    if not times[0] <= fel <= times[-1] or np.any(np.diff(times) <= 0):
+        return cell
+    column = np.interp(fel, times, columns)
+
+    from matplotlib.figure import Figure
+
+    # Match DAMNIT's image thumbnail layout and contrast.
+    figure = Figure(figsize=(1, 1), dpi=300)
+    ax = figure.add_axes((0, 0, 1, 1))
+    pixels = image.fillna(0)
+    vmin, vmax = np.nanquantile(pixels, [0.01, 0.99])
+    raster = pixels.plot.imshow(
+        ax=ax, vmin=vmin, vmax=vmax, add_colorbar=False, add_labels=False
+    )
+    # imshow renders equal-width columns even for a nonlinear sweep calibration.
+    left, right, _, _ = raster.get_extent()
+    ax.axvline(left + (right - left) * (column + 0.5) / time.size, color=_FEL_COLOR)
+    ax.set_axis_off()
+    cell.summary_value = Cell(figure).get_summary()
+    return cell
 
 
 def _quantity_cell(values):
@@ -256,7 +292,9 @@ class VISAR:
             quantities["breakout"] = np.nan
 
         if count == 1:
-            return _shot_image(shots.isel(trainId=0), quantities.isel(trainId=0))
+            measured_shot = quantities.isel(trainId=0)
+            image = _shot_image(shots.isel(trainId=0), measured_shot)
+            return _shot_cell(image, measured_shot.fel.item())
         # An explicit DAMNIT preview would mask the Dataset's shot selector in tinmad.
         return Cell(
             xr.Dataset(

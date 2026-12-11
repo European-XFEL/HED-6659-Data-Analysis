@@ -1,3 +1,4 @@
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -5,6 +6,8 @@ from time import monotonic, sleep
 import h5py
 import numpy as np
 import pytest
+import xarray as xr
+from PIL import Image
 
 damnit = pytest.importorskip("damnit")
 pytest.importorskip("metropc.frontend")
@@ -21,6 +24,7 @@ from hed_6659.metro.damnit import _Writer
 from hed_6659.metro.daq import DAQ_STATE, PROPOSAL_NUMBER, RUN_NUMBER
 from hed_6659.metro.visar import DIPOLE_DELAY, DIPOLE_ENERGY, DIPOLE_TRIGGER, SHUTTER
 from hed_6659.visar.devices import VISAR_DEVICES
+from hed_6659.visar.metro_stream import FrameEvidence, ShotResult
 
 
 def daq(proposal=9876, run=7, state="ACQUIRING"):
@@ -29,6 +33,53 @@ def daq(proposal=9876, run=7, state="ACQUIRING"):
         f"karabo#{PROPOSAL_NUMBER}": proposal,
         f"karabo#{RUN_NUMBER}": run,
     }
+
+
+def test_publisher_marks_fel_in_shot_thumbnail(tmp_path, monkeypatch):
+    proposal, run = 9876, 7
+    with DamnitDB.from_dir(tmp_path, create=True) as db:
+        db.metameta["proposal"] = proposal
+    fragments = []
+    monkeypatch.setattr(
+        extract_data, "notify_new_file", lambda *args: fragments.append(Path(args[-1]))
+    )
+    writer = _Writer(proposal, run, tmp_path)
+    pixels = np.arange(64, dtype=np.uint16).reshape(8, 8)
+    time_axis = np.arange(8.0) ** 2
+    name = "visar_2w.shot"
+
+    def publish(train_id):
+        image = xr.DataArray(
+            pixels,
+            attrs={
+                "recorded_train_id": train_id,
+                "trigger_train_id": train_id,
+                "train_id_offset": 0,
+                "fel_ns": time_axis[2],
+            },
+        )
+        evidence = FrameEvidence(payload=(image, time_axis, np.arange(8.0)))
+        shot = ShotResult(train_id, run, {}, {"VISAR_2w": evidence}, np.empty(0), None)
+        assert "submitted 1 DAMNIT columns" in writer.publish(
+            [("shot", shot)], Event(), Event()
+        )
+        return fragments[-1]
+
+    fragment = publish(100)
+    with h5py.File(fragment) as stored:
+        png = stored[f".reduced/{name}"][()].tobytes()
+        assert f".preview/{name}" not in stored
+    with Image.open(BytesIO(png)) as thumbnail:
+        rgb = np.asarray(thumbnail.convert("RGB"))
+    rows, columns = np.nonzero(np.all(rgb == (231, 106, 255), axis=-1))
+    assert np.unique(rows).size == rgb.shape[0]
+    assert columns.mean() == pytest.approx(rgb.shape[1] * 2.5 / 8, abs=1)
+    with xr.open_dataarray(fragment, group=name, engine="h5netcdf") as stored:
+        np.testing.assert_array_equal(stored.values, pixels)
+        np.testing.assert_array_equal(stored.Time, time_axis)
+
+    with h5py.File(publish(120)) as stored:
+        assert stored[f".reduced/{name}"].asstr()[()] == "2 shots"
 
 
 def test_publisher_submits_context_cells_and_allows_later_processing(
