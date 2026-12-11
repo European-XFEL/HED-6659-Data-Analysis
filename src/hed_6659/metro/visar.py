@@ -14,6 +14,7 @@ from metropc.context import View, ViewGroup
 from ..visar import OffsetWindow
 from ..visar.axes import _time_polynomial, space_axis_um, time_axis_ns
 from ..visar.devices import KEPLER_CAMERAS, VISAR_DEVICES
+from .daq import ACQUISITION, RUN_NUMBER
 
 DIPOLE_TRIGGER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"
 FEL_TRIGGER = "HED_XTD6_PPU/MDL/PPU_TRIGGER.trainTrigger.sequenceStart"
@@ -22,7 +23,6 @@ DIPOLE_ENERGY = "APP_DIPOLE/MDL/DIPOLE_DIAGNOSTIC.energy2W"
 DIPOLE_DELAY = "APP_DIPOLE/MDL/DIPOLE_TIMING.actualPosition"
 EXTRA_BUNCHES = "APP_DIPOLE/MDL/DIPOLE_TIMING.addNbBunches"
 BUNCH_RATE = "APP_DIPOLE/MDL/DIPOLE_TIMING.accRepRate"
-RUN_NUMBER = "HED_DAQ_DATA/DM/RUN_CONTROL.runNumber"
 SHUTTER = "HED_HPLAS_HET/SHUTTER/DIPOLE_PPU.isOpened"
 SHUTTER_BITS = "HED_HPLAS_HET/SWITCH/DIPOLE_PPU_OPEN.hardwareStatusBitField"
 SWEEP_SPEED = {1: 50, 2: 20, 3: 10, 4: 5, 5: 1, 6: 100}
@@ -446,6 +446,7 @@ class VISARShotViews(ViewGroup):
         frames: "view#[by-name]*/frame" = None,
         waveforms: "view#[by-name]DiPOLE/*/waveform" = None,
         run_id: RUN_NUMBER = None,
+        daq: ACQUISITION = None,
         dipole: DIPOLE_TRIGGER = None,
         fel: FEL_TRIGGER = None,
         fel_trains: FEL_TRAINS = None,
@@ -476,7 +477,10 @@ class VISARShotViews(ViewGroup):
             return None
         self.last_train_id = tid
         run_id = None if run_id is None else int(run_id)
-        if self.stream is None or run_id != self.run_id or rewind:
+        daq_snapshot = (daq or {}).get("DAQ/acquisition")
+        acquisition = daq_snapshot[0] if daq_snapshot else None
+        new_acquisition = acquisition is not None and tid == acquisition[2]
+        if self.stream is None or run_id != self.run_id or rewind or new_acquisition:
             self.run_id = run_id
             self.references.clear()
             self.summary = None

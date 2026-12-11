@@ -13,11 +13,11 @@ import xarray as xr
 from metropc.context import View, ViewGroup
 
 from ..varex_sources import VAREX_SOURCES
+from .daq import ACQUISITION, RUN_NUMBER
 from .visar import (
     DIPOLE_TRIGGER,
     FEL_TRAINS,
     FEL_TRIGGER,
-    RUN_NUMBER,
     SHUTTER,
     SHUTTER_BITS,
     _shutter_open,
@@ -167,8 +167,9 @@ class VAREX(ViewGroup):
     recorded exposure's own event.
     """
 
-    def __init__(self, calibration_file, *, replay_run=None):
+    def __init__(self, calibration_file, *, replay_run=None, proposal=6659):
         self.replay_run = replay_run
+        self.proposal = proposal
         self.last_replay_sequence = None
         self.calibration_file = calibration_file
         self.worker = None
@@ -186,7 +187,7 @@ class VAREX(ViewGroup):
     def stream(self):
         from ..xrd.stream import XRDStream
 
-        return XRDStream(self.calibration_file)
+        return XRDStream(self.calibration_file, proposal=self.proposal)
 
     @View.Compute_Reduce(name="VAREX/event", hidden=True, skip_empty=False)
     def analyze(
@@ -197,6 +198,7 @@ class VAREX(ViewGroup):
         panel1: "{panel1}" = None,
         panel2: "{panel2}" = None,
         run_number: RUN_NUMBER = None,
+        daq: ACQUISITION = None,
         dipole_start: DIPOLE_TRIGGER = None,
         fel_start: MASTER_PPU = None,
         ppu_start: FEL_TRIGGER = None,
@@ -220,9 +222,14 @@ class VAREX(ViewGroup):
                 if self.stream.last_train_id is not None and tid < self.stream.last_train_id:
                     self.stream.reset()
         run = self.replay_run if self.replay_run is not None else run_number
+        daq_snapshot = (daq or {}).get("DAQ/acquisition")
+        acquisition = daq_snapshot[0] if daq_snapshot else None
+        if acquisition is not None and tid == acquisition[2]:
+            self.stream.reset()
         exposure = self.stream.capture(
             run,
             int(tid),
+            proposal=acquisition[0] if acquisition is not None else self.proposal,
             panel1=panel1,
             panel2=panel2,
             dipole_start=dipole_start,

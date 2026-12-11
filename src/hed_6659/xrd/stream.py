@@ -45,6 +45,7 @@ class _PanelDark:
 class CapturedExposure:
     """Corrected panels at one trigger and the run's preshot-pairing state."""
 
+    proposal: int
     run_number: int
     train_id: int
     kind: str
@@ -61,10 +62,11 @@ class XRDStream:
     darks than the offline processor, which can read later frames.
     """
 
-    def __init__(self, calibration_file, *, n_dark_frames=30):
+    def __init__(self, calibration_file, *, n_dark_frames=30, proposal=6659):
         if n_dark_frames < 1:
             raise ValueError("n_dark_frames must be positive")
         self.calibration_file = calibration_file
+        self.proposal = proposal
         self.n_dark_frames = n_dark_frames
         self.reset()
 
@@ -90,6 +92,7 @@ class XRDStream:
         run_number,
         train_id,
         *,
+        proposal=None,
         panel1=None,
         panel2=None,
         dipole_start=None,
@@ -147,12 +150,20 @@ class XRDStream:
         panels = {
             name: self.darks[name].correct(frame) for name, frame in frames.items()
         }
-        return CapturedExposure(self.run_number, tid, kind, sample, panels, self.pairing)
+        return CapturedExposure(
+            self.proposal if proposal is None else proposal,
+            self.run_number,
+            tid,
+            kind,
+            sample,
+            panels,
+            self.pairing,
+        )
 
     def analyze(self, exposure):
         """Integrate captured exposures serially, in capture order, on one worker."""
         measurement = {
-            "proposal": 6659,
+            "proposal": exposure.proposal,
             "run_number": exposure.run_number,
             "train_id": exposure.train_id,
             "kind": exposure.kind,

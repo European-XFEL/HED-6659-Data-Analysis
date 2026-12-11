@@ -16,7 +16,7 @@ def stages():
 
     with ExitStack() as exits:
 
-        def start(source, *, subscriptions, features=()):
+        def start(source, *, subscriptions, features=(), parameters=None):
             address = f"inproc://test-metro-{uuid4()}"
             reduce_address, output_address = address + "-reduce", address + "-output"
 
@@ -36,6 +36,7 @@ def stages():
                     path=str(CONTEXT),
                     event_alias="train",
                     features=features,
+                    parameters=parameters,
                     sr=runner,
                 )
                 internal["internal#context"] = ctx
@@ -73,6 +74,7 @@ def stages():
                     messages[opcode.decode()] = data["data"]
                 pytest.fail(f"Metro failed to emit an event after train {tid}")
 
+            send.set_parameters = reduce.on_params
             return send
 
         yield start

@@ -38,6 +38,8 @@ and record the retained sample range. Set crop_profiles=False in DiPOLE to
 save full captures.
 Set profile_515_window_ns or profile_1030_window_ns to a pair of bounds in ns
 on the scope's native time axis to save a fixed window for that scope.
+For proposal 11658, the 515 nm shot pulse is recorded 10 trains after the
+trigger. Use the same offset as Metro to retain that capture on reprocessing.
 
 The dipole_analysis instance can sit alongside an existing shutter or
 trigger-mask group such as the p011658 context's dipole.open.
@@ -68,4 +70,7 @@ else:
 
 visar_1w = VISAR(title="VISAR 1w", camera="VISAR_1w", calibration_file=calibration)
 sop = VISAR(title="SOP", camera="SOP", calibration_file=calibration)
-dipole_analysis = DiPOLE(title="DiPOLE analysis")
+dipole_analysis = DiPOLE(
+    title="DiPOLE analysis",
+    profile_515_train_id_offset=10 if proposal == 11658 else None,
+)

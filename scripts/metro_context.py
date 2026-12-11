@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
 """Live HED streak-camera, DiPOLE, VISAR breakout and VAREX XRD views.
 
-Set HED_METRO_PROPOSAL=6659 for the KEPLER2 and two-detector VAREX setup.
+Set the Metro parameter instrument_setup to 6659 for KEPLER2 and VAREX,
+or 11658 for the two DiPOLE scopes. These values identify instrument
+configurations. Set proposal for the recorded VAREX metadata in file replay.
+Set calibration_file and sample_source when using different calibrations or
+Karabo sample metadata. These startup settings apply when the context loads.
 The file runner automatically selects the recorded camera channel. Replay
 one run at a time.
 
     extra-metropc-run scripts/metro_context.py --proposal 11658 390 --raw-only
 
-Set HED_METRO_REPLAY_RUN to record the run number in shot metadata.
-Proposal 6659 requires it because the arm-3 recording offset depends on the run.
+Set the replay_run parameter to record the run number in shot metadata.
+The 6659 setup requires it because the arm-3 recording offset depends on the run.
 Live processing uses the DAQ run number to keep references inside each run.
 If the workers lack OpenCV, shot frames use pixel coordinates and the camera
 info view reports that calibration was skipped. For calibrated processing,
 run the workers with the analysis environment using --popenrunner PYTHON.
 Set camera_windows to a mapping of camera names to sequences of OffsetWindow
 objects to select a different camera setup or recorded train ID offsets.
-Set sample_source to override the proposal's Karabo sample-name property.
 
 VISAR/shotSummary reports every finalized trigger and its camera associations.
 The Metro event that publishes a shot can follow the physical trigger by
@@ -48,26 +51,35 @@ streak-camera controls. Metro 1.5.1's file reader requires those controls
 on each selected train. Use analysis workers with the XRD dependencies and
 allow time for the first HEXRD projection to initialize.
 
-    HED_METRO_PROPOSAL=6659 HED_METRO_REPLAY_RUN=1111 \
-        OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
-        extra-metropc-run scripts/metro_context.py --proposal 6659 1111 \
+In replay.yaml, set instrument_setup: 6659, proposal: 6659, and replay_run: 1111
+on separate lines. Launch the file replay with the startup parameters.
+
+    extra-metropc-run scripts/metro_context.py --from-yaml replay.yaml --proposal 6659 1111 \
         --raw-only --by-index :200 --loop --rate 1 --pool 2 --readahead 1 --procahead 1 \
         --popenrunner "$PWD/.venv/bin/python"
 
 The Metro 1.5.1 file reader needs a following train to dispatch an exposure.
+
+Set DAMNIT/enabled in Metro to publish results using the variable names in
+examples/damnit_context.py. Workers need the project's damnit extra installed.
+The live RunManager must report ACQUIRING and valid proposal and run numbers.
+Metro uses these IDs and the proposal's usr/Shared/amore directory by default.
+Set DAMNIT/directory to override it with a directory for the same proposal.
+DAMNIT/status shows the destination and write results. File replay only displays
+data.
 """
 
 # Metro injects its context decorator into this script.
 # ruff: noqa: F821
 
 import sys
-from os import environ
 from pathlib import Path
 
 # The frontend can load the view definitions directly from this checkout.
 source_dir = str(Path(ctx.path).expanduser().resolve().parent.parent / "src")
 sys.path.insert(0, source_dir)
 try:
+    from hed_6659.metro.damnit import DamnitPublisher
     from hed_6659.metro.profiles import ProfileScope
     from hed_6659.metro.visar import (
         DIPOLE_DELAY,
@@ -79,39 +91,54 @@ try:
 finally:
     sys.path.remove(source_dir)
 
-proposal = 11658
-replay_run = None
-if "HED_METRO_PROPOSAL" in environ:
-    proposal = int(environ["HED_METRO_PROPOSAL"])
-if "HED_METRO_REPLAY_RUN" in environ:
-    replay_run = int(environ["HED_METRO_REPLAY_RUN"])
+parameters(
+    instrument_setup=11658,
+    proposal=0,
+    replay_run=0,
+    calibration_file="",
+    sample_source="",
+)
+if instrument_setup not in (6659, 11658):
+    raise ValueError("Set instrument_setup to 6659 or 11658")
+replay = "replay" in ctx.features
+recorded_run = replay_run if replay and replay_run > 0 else None
 camera_windows = None
-sample_source = None
-replay = "replay" in ctx.features or replay_run is not None
 camera_channel = "daqOutput" if replay else "output"
 calibration = {
     6659: "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml",
     11658: "/gpfs/exfel/exp/HED/202601/p011658/usr/Shared/metro/visar_calibration_values_new.toml",
 }
 
-if replay and proposal == 6659 and (replay_run is None or replay_run <= 0):
-    raise ValueError("Set HED_METRO_REPLAY_RUN to the recorded run number for 6659")
+if replay and instrument_setup == 6659 and recorded_run is None:
+    raise ValueError("Set replay_run to the recorded run number for the 6659 setup")
 
-profiles = (ProfileScope(515, crop=False), ProfileScope(1030)) if proposal == 11658 else ()
-streak_views(
-    proposal,
-    calibration[proposal],
+calibration_path = calibration_file or calibration[instrument_setup]
+profiles = (
+    (ProfileScope(515, crop=False), ProfileScope(1030))
+    if instrument_setup == 11658
+    else ()
+)
+visar = streak_views(
+    instrument_setup,
+    calibration_path,
     channel=camera_channel,
-    replay_run=replay_run,
+    replay_run=recorded_run,
     replay=replay,
     camera_windows=camera_windows,
-    sample_source=sample_source,
+    sample_source=sample_source or None,
     profiles=profiles,
 )
-if proposal == 6659:
+if instrument_setup == 6659:
     from hed_6659.metro.xrd import VAREX
 
-    VAREX(calibration[proposal], replay_run=replay_run)
+    VAREX(
+        calibration_path,
+        replay_run=recorded_run,
+        proposal=(proposal if replay else 0) or instrument_setup,
+    )
+
+if not replay:
+    DamnitPublisher(visar.cameras)
 
 
 @View.Scalar(name="triggerFEL")

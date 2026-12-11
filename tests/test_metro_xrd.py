@@ -11,6 +11,8 @@ from metropc.stage import ReduceContext
 from pyFAI.detectors import Detector
 from pyFAI.integrator.azimuthal import AzimuthalIntegrator
 
+from hed_6659.metro.damnit import _Writer
+from hed_6659.metro.daq import DAQ_STATE, PROPOSAL_NUMBER
 from hed_6659.metro.visar import (
     DIPOLE_TRIGGER,
     FEL_TRAINS,
@@ -27,18 +29,28 @@ SOURCE = "from hed_6659.metro.xrd import VAREX\n"
 PANEL = "karabo#HED_EXP_VAREX/CAM/{}:daqOutput[data.image.pixels]"
 
 
-def test_6659_replay_environment_selects_varex_and_streak_views(monkeypatch):
+def test_replay_parameters_select_instrument_setup_independently_of_proposal():
     source = CONTEXT.read_text().replace(
         "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml",
         str(CONTEXT.with_name("visar_calibration_values.toml")),
     )
-    monkeypatch.setenv("HED_METRO_PROPOSAL", "6659")
-    monkeypatch.setenv("HED_METRO_REPLAY_RUN", "1111")
-    ctx = Context(source, path=str(CONTEXT), event_alias="train", features=["replay"])
-    assert {"KEPLER2/shot", "VAREX/preshot/cake", "VAREX/shockFraction"} <= ctx.views.keys()
+    ctx = Context(
+        source,
+        path=str(CONTEXT),
+        event_alias="train",
+        features=["replay"],
+        parameters={"instrument_setup": 6659, "proposal": 9876, "replay_run": 1111},
+    )
+    assert {
+        "KEPLER2/shot",
+        "VAREX/preshot/cake",
+        "VAREX/shockFraction",
+    } <= ctx.views.keys()
     assert "DiPOLE/515nm/CH1/profile" not in ctx.views
     assert str(ctx.views["VAREX/event"].args["panel1"]) == PANEL.format(1)
     assert str(ctx.views["VAREX/event"].args["panel2"]) == PANEL.format(2)
+    assert ctx.parameters["proposal"] == 9876
+    assert "DAMNIT/status" not in ctx.views
 
 
 def event(
@@ -239,8 +251,24 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         return project(panels)
 
     monkeypatch.setattr(geometry.projection, "project", wait_for_release)
+    submitted = []
+
+    def collect_xrd(self, observations, cancelled, shutdown):
+        for kind, value in observations:
+            if kind == "xrd":
+                result, _ = value
+                submitted.append(
+                    (self.proposal, self.run, result.proposal, result.train_id)
+                )
+        return f"r{self.run}: submitted"
+
+    monkeypatch.setattr(_Writer, "publish", collect_xrd)
     source = (
         SOURCE + "VAREX('small.toml')\n"
+        "from hed_6659.metro.damnit import DamnitPublisher\n"
+        "@View.Compute_Reduce(name='VISAR/association', hidden=True)\n"
+        "def association(): pass\n"
+        "DamnitPublisher({})\n"
         "@View.Scalar_Reduce(name='otherTrain')\n"
         "def other_train(tid: 'internal#train_id'):\n"
         "    return tid\n"
@@ -251,12 +279,27 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     ]
     send = stages(
         source,
-        subscriptions=[*subscriptions, PREFIX + "shockFraction", "view#otherTrain"],
+        subscriptions=[
+            *subscriptions,
+            PREFIX + "shockFraction",
+            "view#otherTrain",
+            "view#DAMNIT/status",
+        ],
     )
 
-    def train(tid, run, **inputs):
-        out = send(tid % 2, tid, tid - 50, event(tid, live=True, run=run, **inputs))
+    def train(tid, run, *, proposal=9876, **inputs):
+        controls = {
+            f"karabo#{DAQ_STATE}": "ACQUIRING",
+            f"karabo#{PROPOSAL_NUMBER}": proposal,
+        }
+        out = send(
+            tid % 2,
+            tid,
+            tid - 50,
+            {**controls, **event(tid, live=True, run=run, **inputs)},
+        )
         assert out.pop("view#otherTrain") == tid
+        out.pop("view#DAMNIT/status", None)
         return out
 
     dark = np.full((3, 4), 20, dtype=np.uint16)
@@ -266,12 +309,17 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         assert started.wait(5)
 
         assert train(52, 7, panel1=dark + 6, panel2=dark + 6, shot=True) == {}
-        assert train(53, 8, panel1=dark + 60, panel2=dark + 60) == {}
-        assert train(54, 8, panel1=dark + 64, panel2=dark + 64, shot=True) == {}
+        # Reuse run 7 in a different proposal while the old results are queued.
+        assert train(53, 7, proposal=9877, panel1=dark + 60, panel2=dark + 60) == {}
+        assert (
+            train(54, 7, proposal=9877, panel1=dark + 64, panel2=dark + 64, shot=True)
+            == {}
+        )
         # Only VAREX 2 collects a dark in run 9. VAREX 1 must not reuse
-        # its run-8 dark when both panels record the shot.
-        assert train(55, 9, panel2=dark + 5) == {}
-        assert train(56, 9, panel1=dark, panel2=dark, shot=True) == {}
+        # its earlier dark when both panels record the shot.
+        assert train(55, 9, proposal=9877, panel2=dark + 5) == {}
+        assert train(56, 9, proposal=9877, panel1=dark, panel2=dark, shot=True) == {}
+        send.set_parameters({"DAMNIT/enabled": True})
     finally:
         release.set()
 
@@ -279,7 +327,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     tid = 57
     deadline = monotonic() + 5
     while len(completed) < 4 and monotonic() < deadline:
-        out = train(tid, 9)
+        out = train(tid, 9, proposal=9877)
         if out:
             completed.append(out)
         tid += 1
@@ -288,7 +336,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     for out, role, run, tag in (
         (first, "preshot", 7, 51),
         (paired, "shot", 7, 52),
-        (next_run, "shot", 8, 54),
+        (next_run, "shot", 7, 54),
         (partial, "shot", 9, 56),
     ):
         assert out[PREFIX + role + "/runNumber"] == run
@@ -306,3 +354,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     np.testing.assert_array_equal(
         partial[PREFIX + "shot/varex2"], np.full(dark.shape, -5)
     )
+    while not submitted and monotonic() < deadline:
+        train(tid, 9, proposal=9877)
+        tid += 1
+    assert submitted == [(9877, 9, 9877, 56)]

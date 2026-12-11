@@ -333,6 +333,57 @@ def test_ambiguous_second_shot_is_reported(context, monkeypatch):
     )
 
 
+def test_metro_varex_cells_match_offline_columns(context, monkeypatch):
+    preshot = _measurement(100, "preshot", 1.0)
+    shot = _measurement(110, "shot", 0.6)
+    computed, _ = _execute(context, monkeypatch, preshot, shot)
+    assert not computed.errors
+
+    stream = xrd.VAREXCells()
+    pairing = xrd.PreshotFit()
+    updates = {}
+    for measurement in (preshot, shot):
+        fit = pairing.update(measurement.train_id, measurement.kind, measurement.lineout)
+        updates.update(stream.update(measurement, fit))
+        assert stream.update(measurement, fit) == {}
+    assert stream.update(_measurement(120, "preshot", 0.7), None) == {}
+    assert set(updates) == {
+        f"varex.{name}"
+        for name in (
+            "varex1_preshot", "varex2_preshot", "cake_preshot",
+            "varex1_shot", "varex2_shot", "cake_shot",
+            "projection", "lineout", "shock_fraction",
+        )
+    }
+    for name, value in updates.items():
+        offline = computed.cells[name.replace("varex.", "detector.", 1)]
+        if isinstance(value, damnit_context.Cell):
+            xr.testing.assert_identical(value.data, offline.data)
+            if name.endswith(".lineout"):
+                assert value.preview.to_plotly_json() == offline.preview.to_plotly_json()
+            else:
+                assert value.get_summary().data == offline.get_summary().data
+        elif isinstance(value, (xr.Dataset, xr.DataArray)):
+            xr.testing.assert_identical(value, offline.data)
+        else:
+            assert value == offline.data
+
+
+def test_metro_partial_preshot_replaces_unavailable_images():
+    stream = xrd.VAREXCells()
+    stream.update(_measurement(100, "preshot", 1.0), None)
+    updates = stream.update(_measurement(105, "preshot", None), None)
+    assert set(updates) == {
+        "varex.varex1_preshot", "varex.varex2_preshot", "varex.cake_preshot",
+    }
+    for name in ("varex.varex2_preshot", "varex.cake_preshot"):
+        assert updates[name].data is None
+        assert updates[name].get_summary() == "Unavailable"
+    shot = stream.update(_measurement(110, "shot", 0.6), None)
+    assert shot["varex.lineout"].data.train_id.values.tolist() == [100, 110]
+    assert "varex.shock_fraction" not in shot
+
+
 def test_xrd_dataset_keeps_metadata_when_both_panels_are_missing(
     context, monkeypatch, tmp_path
 ):

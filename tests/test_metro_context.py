@@ -51,10 +51,10 @@ if sys.version_info >= (3, 11):
 assert not blocked.intersection(sys.modules)
 sys.modules.update(dict.fromkeys(blocked))
 source = sys.stdin.read()
-for proposal, view in [(11658, 'DiPOLE/1030nm/CH1/profile'),
+for setup, view in [(11658, 'DiPOLE/1030nm/CH1/profile'),
                        (6659, 'VAREX/shockFraction')]:
-    ctx = Context(source.replace('proposal = 11658', f'proposal = {proposal}'),
-                  path=sys.argv[1], event_alias='train')
+    ctx = Context(source, path=sys.argv[1], event_alias='train',
+                  parameters={'instrument_setup': setup})
     assert 'VISAR/shotSummary' in ctx.views
     assert 'info/VISAR' in ctx.views
     assert view in ctx.views
