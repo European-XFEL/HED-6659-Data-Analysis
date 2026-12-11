@@ -120,7 +120,7 @@ def _annotate_shot(image, quantities):
             )
             if has_fel:
                 text.append(
-                    ("breakout_delta", f"Δt (breakout − FEL) {breakout - fel:+.3f} ns")
+                    ("breakout_delta", f"Δt (FEL − breakout) {fel - breakout:+.3f} ns")
                 )
 
     for name, title, default_unit in (

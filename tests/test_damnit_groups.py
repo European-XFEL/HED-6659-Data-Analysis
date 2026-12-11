@@ -199,7 +199,7 @@ second = VISAR(
     assert (marks["breakout"]["coord"], marks["breakout"]["value"]) == ("Time_103", 3.5)
     assert marks["fel"].get("label_style", {}).get("offset", [4, -4]) == [4, -4]
     assert marks["breakout"]["label_style"]["offset"] == [4, -22]
-    assert marks["breakout_delta"]["label"] == "Δt (breakout − FEL) -0.500 ns"
+    assert marks["breakout_delta"]["label"] == "Δt (FEL − breakout) +0.500 ns"
     assert marks["dipole_energy"]["label"] == "DiPOLE energy 33.25 J"
     assert marks["dipole_delay"]["label"] == "DiPOLE delay -8.25 ns"
     assert marks["sweep_delay"]["label"] == "Sweep delay 3 ns"
