@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +17,7 @@ from hed_6659.metro.visar import (
     DIPOLE_TRIGGER,
     RUN_NUMBER,
     SHUTTER,
+    StreakCamera,
 )
 from hed_6659.visar.devices import VISAR_DEVICES
 from tests.test_visar_shocks import fringe_images
@@ -22,11 +25,58 @@ from tests.test_visar_shocks import fringe_images
 CONTEXT = Path(__file__).resolve().parents[1] / "scripts" / "metro_context.py"
 
 
-def test_staged_profile_preserves_native_time_and_checks_recorded_tag(stages):
+def test_frontend_loads_both_proposals_without_worker_dependencies(tmp_path):
+    cameras = ("KEPLER1", "KEPLER2", "VISAR_2w", "VISAR_1w", "SOP")
+    calibration = tmp_path / "calibration.toml"
+    calibration.write_text(toml.dumps({name: {} for name in ("global", *cameras)}))
+    source = "\n".join(
+        line.split(":", 1)[0] + f": {str(calibration)!r},"
+        if line.startswith(("    6659: ", "    11658: "))
+        else line
+        for line in CONTEXT.read_text().splitlines()
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+
+import metropc.euxfel
+from metropc.frontend import Context
+
+blocked = {'cv2', 'fabio', 'hexrd', 'pyFAI'}
+if sys.version_info >= (3, 11):
+    blocked.add('toml')
+assert not blocked.intersection(sys.modules)
+sys.modules.update(dict.fromkeys(blocked))
+source = sys.stdin.read()
+for proposal, view in [(11658, 'DiPOLE/1030nm/CH1/profile'),
+                       (6659, 'VAREX/shockFraction')]:
+    ctx = Context(source.replace('proposal = 11658', f'proposal = {proposal}'),
+                  path=sys.argv[1], event_alias='train')
+    assert 'VISAR/shotSummary' in ctx.views
+    assert 'info/VISAR' in ctx.views
+    assert view in ctx.views
+""",
+            str(CONTEXT),
+        ],
+        input=source,
+        text=True,
+        check=True,
+    )
+
+
+def test_staged_profile_only_publishes_matched_shots(stages, tmp_path):
+    calibration = tmp_path / "synthetic.toml"
+    calibration.write_text("[global]\n")
     profile = "view#DiPOLE/1030nm/CH1/"
     send = stages(
         "from hed_6659.metro.profiles import ProfileScope\n"
-        "ProfileScope(1030, window_ns=(-10.0, 40.0))",
+        "from hed_6659.metro.visar import streak_views\n"
+        "scope = ProfileScope(1030, window_ns=(-10.0, 40.0))\n"
+        f"streak_views(11658, {str(calibration)!r}, replay_run=1, "
+        "camera_windows={}, profiles=(scope,))",
         subscriptions=(profile + "profile", profile + "recordedTrainId"),
     )
     time = np.arange(-12.0, 43.0) + 0.125
@@ -40,16 +90,104 @@ def test_staged_profile_preserves_native_time_and_checks_recorded_tag(stages):
         "karabo#HED_DIPOLE/SCOPE/PROFILES_1030.ch1.timeUnit": "ns",
     }
 
-    assert send(1, 50, 0, inputs) == {}
-    output = send(0, 51, 1, inputs)
+    assert send(0, 49, 0, {**inputs, scope + "[data.trainId]": 49}) == {}
+    assert send(1, 50, 1, {**inputs, f"karabo#{DIPOLE_TRIGGER}": 50}) == {}
+    output = send(0, 51, 2, inputs)
     assert output[profile + "recordedTrainId"] == 51
     trace = output[profile + "profile"]
     selection = (time >= -10.0) & (time <= 40.0)
     assert trace.dims == ("Time [ns]",)
     assert trace.dtype == signal.dtype
     assert trace.attrs["recorded_train_id"] == 51
+    assert trace.attrs["trigger_train_id"] == 50
+    assert trace.attrs["train_id_offset"] == 1
     np.testing.assert_array_equal(trace.coords["Time [ns]"], time[selection])
     np.testing.assert_array_equal(trace, signal[selection])
+    assert send(1, 60, 3, {f"karabo#{DIPOLE_TRIGGER}": 60}) == {}
+    assert send(0, 61, 4, inputs) == {}  # The embedded tag is for another train.
+
+
+def test_staged_515_scope_waits_for_the_pulse_capture(stages, tmp_path):
+    calibration = tmp_path / "synthetic.toml"
+    cameras = ("KEPLER1", "VISAR_2w", "VISAR_1w", "SOP")
+    calibration.write_text(toml.dumps({name: {} for name in ("global", *cameras)}))
+    config = (
+        "/gpfs/exfel/exp/HED/202601/p011658/usr/Shared/metro/"
+        "visar_calibration_values_new.toml"
+    )
+    source = CONTEXT.read_text().replace(config, str(calibration))
+    prefix = "view#DiPOLE/515nm/CH1/"
+    profile, status = prefix + "profile", prefix + "matchStatus"
+    send = stages(
+        source,
+        features=("replay",),
+        subscriptions=(profile, status),
+    )
+    scope = "karabo#HED_DIPOLE/SCOPE/PROFILES_515:ch1.output"
+    time_ns = np.arange(1000) * 0.1
+
+    def capture(tid, signal):
+        return {
+            scope + "[data.corrected]": signal,
+            scope + "[data.timeAxis]": time_ns,
+            scope + "[data.trainId]": tid,
+            scope + "[data.nr_points]": time_ns.size,
+            "karabo#HED_DIPOLE/SCOPE/PROFILES_515.ch1.timeUnit": "ns",
+        }
+
+    baseline = np.zeros(time_ns.size)
+    pulse = baseline.copy()
+    pulse[400:420] = 5
+    assert send(0, 100, 0, {**capture(100, baseline), f"karabo#{DIPOLE_TRIGGER}": 100}) == {}
+    assert send(1, 101, 1, capture(101, baseline)) == {}
+    assert send(0, 109, 2, capture(109, baseline)) == {}
+    output = send(1, 110, 3, capture(110, pulse))
+    trace = output[profile]
+    np.testing.assert_array_equal(trace, pulse)
+    np.testing.assert_array_equal(trace["Time [ns]"], time_ns)
+    assert trace.attrs["source_sample_start"] == 0
+    assert trace.attrs["source_sample_count"] == time_ns.size
+    assert trace.attrs["recorded_train_id"] == 110
+    assert trace.attrs["trigger_train_id"] == 100
+    assert trace.attrs["train_id_offset"] == 10
+    assert output[status] == "Trigger 100 · recorded 110 (+10 trains)"
+    assert send(0, 120, 4, {f"karabo#{DIPOLE_TRIGGER}": 120}) == {}
+    missing = send(1, 130, 5)
+    assert profile not in missing
+    assert missing[status] == "Trigger 120 · missing"
+
+
+def test_staged_shot_info_updates_only_for_the_matching_varex_shot(stages, tmp_path):
+    calibration = tmp_path / "synthetic.toml"
+    calibration.write_text("[global]\n[KEPLER1]\n")
+    send = stages(
+        "from hed_6659.metro.visar import streak_views\n"
+        "from hed_6659.visar import OffsetWindow\n"
+        f"streak_views(6659, {str(calibration)!r}, replay_run=7, "
+        "camera_windows={'KEPLER1': [OffsetWindow(1, 1)]})\n"
+        "@View.Compute_Reduce(name='VAREX/shotInfo', hidden=True)\n"
+        "def xrd(tid: 'internal#train_id'):\n"
+        "    if tid in (100, 203, 302):\n"
+        "        shot = {100: 100, 203: 200, 302: 200}[tid]\n"
+        "        return dict(run_number=7, train_id=shot, status=f'VAREX1 shot {shot}',"
+        " preshot_train_id=shot-10, multiplier=0.5)\n",
+        subscriptions=("view#info/VISAR",),
+    )
+
+    def trigger(tid, sequence):
+        assert send(0, tid, sequence, {f"karabo#{DIPOLE_TRIGGER}": tid}) == {}
+
+    info = "view#info/VISAR"
+    trigger(100, 0)
+    assert "VAREX1 shot 100" in send(1, 101, 1)[info]
+    trigger(200, 2)
+    before = send(1, 201, 3)[info]
+    assert "train 200" in before and "VAREX1" not in before
+    after = send(0, 203, 4)[info]
+    assert "train 200" in after and "VAREX1 shot 200" in after
+    trigger(300, 5)
+    assert "train 300" in send(1, 301, 6)[info]
+    assert send(0, 302, 7) == {}
 
 
 def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):
@@ -91,6 +229,45 @@ def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):
     np.testing.assert_array_equal(shot, pixels[::4, ::4])
 
 
+def test_file_replay_matches_uncalibrated_frames_across_workers_and_laps(
+    stages, tmp_path, monkeypatch
+):
+    calibration = tmp_path / "synthetic.toml"
+    cameras = ("KEPLER1", "VISAR_2w", "VISAR_1w", "SOP")
+    calibration.write_text(toml.dumps({name: {} for name in ("global", *cameras)}))
+    source = CONTEXT.read_text()
+    config = (
+        "/gpfs/exfel/exp/HED/202601/p011658/usr/Shared/metro/"
+        "visar_calibration_values_new.toml"
+    )
+    source = source.replace(config, str(calibration))
+
+    def missing_opencv(self, image, sweep):
+        raise ModuleNotFoundError(name="cv2")
+
+    monkeypatch.setattr(StreakCamera, "_correct", missing_opencv)
+    prefix = "view#KEPLER1/"
+    send = stages(
+        source,
+        features=("replay",),
+        subscriptions=(prefix + "shot", prefix + "info", "view#VISAR/shotSummary"),
+    )
+    stream, key = VISAR_DEVICES["KEPLER1"]["detector"]
+    pixels = np.arange(64, dtype=np.uint16).reshape(8, 8)
+    for sequence in (0, 3):
+        assert send(0, 100, sequence, {f"karabo#{DIPOLE_TRIGGER}": 100}) == {}
+        assert send(1, 101, sequence + 1, {f"karabo#{stream}[{key}]": pixels}) == {}
+        output = send(0, 102, sequence + 2)
+        assert "Trigger 100 · KEPLER1 101" in output["view#VISAR/shotSummary"]
+        shot = output[prefix + "shot"]
+        assert shot.attrs["run_id"] is None
+        assert shot.attrs["trigger_train_id"] == 100
+        assert shot.attrs["train_id_offset"] == 1
+        assert shot.dims == ("Row [px]", "Column [px]")
+        assert "OpenCV is unavailable" in output[prefix + "info"]
+        np.testing.assert_array_equal(shot, pixels[::4, ::4])
+
+
 def test_staged_visar_pools_camera_evidence_at_the_physical_trigger(stages, tmp_path):
     calibration = tmp_path / "synthetic.toml"
     calibration.write_text(
@@ -120,6 +297,7 @@ def test_staged_visar_pools_camera_evidence_at_the_physical_trigger(stages, tmp_
         source,
         subscriptions=(
             "view#KEPLER1/matchStatus",
+            "view#info/VISAR",
             *(
                 view.path
                 for name, view in context.views.items()
@@ -177,6 +355,7 @@ def test_staged_visar_pools_camera_evidence_at_the_physical_trigger(stages, tmp_
         f"karabo#{DIPOLE_TRIGGER}": 100,
         f"karabo#{DIPOLE_DELAY}": 4.7,
         f"karabo#{DIPOLE_ENERGY}": 33.25,
+        "karabo#HED_PLAYGROUND/MDL/SamplePositionList_2.actualSampleName": "A < B & C",
     }
     trigger_train = train(1, 100, 2, {**trigger, **frame("SOP", shot)}, shutter=True)
     assert "view#VISAR/triggerTrainId" not in trigger_train
@@ -207,12 +386,26 @@ def test_staged_visar_pools_camera_evidence_at_the_physical_trigger(stages, tmp_
         assert output[prefix + "xrayDelay"] == pytest.approx(-2.0)
         assert output[prefix + "breakout"] == pytest.approx(12.54864865)
         assert output[prefix + "breakoutMinusFEL"] == pytest.approx(14.54864865)
+        assert list(image.attrs["vlines"].values()) == [
+            "FEL (-2.000 ns)",
+            "\nVISAR breakout (12.549 ns)",
+        ]
     # Each camera supplies two crossings separated by more than the cluster
     # tolerance. The crossings agree across cameras and establish two shocks.
     np.testing.assert_allclose(
         output["view#VISAR/shockTimes"], [12.54864865, 12.86972973]
     )
     assert output["view#KEPLER1/matchStatus"] == "100 missing []"
+    html = output["view#info/VISAR"]
+    assert '<table width="100%"' in html
+    assert "font-size: 24pt" in html
+    assert "font-size: 19.2pt" in html
+    assert "DiPOLE shot · train 100 · run 1" in html
+    assert "Sample A &lt; B &amp; C" in html
+    assert "Energy 33.25 J · Delay 4.7 ns" in html
+    assert "Confirmed shocks 12.549, 12.870 ns" in html
+    assert "Missing" in html
+    assert "VISAR 2w" in html and ">101</td>" in html
 
     train(0, 200, 5, {**frame(arm2, shot), f"karabo#{DIPOLE_TRIGGER}": 200})
     train(1, 201, 6, frame(arm2, shot))

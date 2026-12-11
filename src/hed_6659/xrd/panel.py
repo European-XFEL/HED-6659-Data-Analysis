@@ -7,11 +7,7 @@ from extra_data import by_id
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
 from ..utils import dipole_ppu_open, dipole_trigger, fel_trigger, ppu_trigger
-
-VAREX_SOURCES = {
-    "VAREX1": "HED_EXP_VAREX/CAM/1:daqOutput",
-    "VAREX2": "HED_EXP_VAREX/CAM/2:daqOutput",
-}
+from ..varex_sources import VAREX_SOURCES
 
 
 def shot_trains(run) -> list[tuple[int, str]]:

@@ -66,12 +66,16 @@ class XRDStream:
             raise ValueError("n_dark_frames must be positive")
         self.calibration_file = calibration_file
         self.n_dark_frames = n_dark_frames
-        self.run_number = None
-        self.last_train_id = None
+        self.reset()
 
     @cached_property
     def geometry(self):
         return XRDGeometry.from_config(self.calibration_file)
+
+    def reset(self):
+        """Clear run data while retaining the calibrated geometry."""
+        self.last_train_id = None
+        self._start_run(None)
 
     def _start_run(self, run_number):
         self.run_number = run_number

@@ -27,14 +27,18 @@ SOURCE = "from hed_6659.metro.xrd import VAREX\n"
 PANEL = "karabo#HED_EXP_VAREX/CAM/{}:daqOutput[data.image.pixels]"
 
 
-def test_6659_context_includes_varex_and_streak_views():
-    source = CONTEXT.read_text().replace("proposal = 11658\n", "proposal = 6659\n")
-    source = source.replace(
+def test_6659_replay_environment_selects_varex_and_streak_views(monkeypatch):
+    source = CONTEXT.read_text().replace(
         "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml",
         str(CONTEXT.with_name("visar_calibration_values.toml")),
     )
-    ctx = Context(source, path=str(CONTEXT), event_alias="train")
+    monkeypatch.setenv("HED_METRO_PROPOSAL", "6659")
+    monkeypatch.setenv("HED_METRO_REPLAY_RUN", "1111")
+    ctx = Context(source, path=str(CONTEXT), event_alias="train", features=["replay"])
     assert {"KEPLER2/shot", "VAREX/preshot/cake", "VAREX/shockFraction"} <= ctx.views.keys()
+    assert "DiPOLE/515nm/CH1/profile" not in ctx.views
+    assert str(ctx.views["VAREX/event"].args["panel1"]) == PANEL.format(1)
+    assert str(ctx.views["VAREX/event"].args["panel2"]) == PANEL.format(2)
 
 
 def event(
@@ -90,7 +94,7 @@ def small_geometry(monkeypatch):
 
 
 def test_replay_integrates_and_pairs_two_distributed_exposures(
-    stages, small_geometry, monkeypatch
+    stages, small_geometry, monkeypatch, tmp_path
 ):
     # Model queued trains reaching the reducer after a slow file-replay integration.
     check_arrival = ReduceContext.is_event_in_time
@@ -114,10 +118,15 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
         "cakeCount",
     )
     views = [f"{kind}/{name}" for kind in ("preshot", "shot") for name in measures]
-    views += ["shockFraction", "scaledPreshot", "difference"]
+    views += ["shockFraction", "scaledPreshot", "shotVsScaledPreshot", "difference"]
+    calibration = tmp_path / "synthetic.toml"
+    calibration.write_text("[global]\n")
     send = stages(
-        SOURCE + "VAREX('small.toml', replay_run=7)",
-        subscriptions=[PREFIX + name for name in views],
+        SOURCE
+        + "from hed_6659.metro.visar import streak_views\n"
+        + f"streak_views(6659, {str(calibration)!r}, camera_windows={{}}, replay_run=7)\n"
+        + "VAREX('small.toml', replay_run=7)",
+        subscriptions=[*(PREFIX + name for name in views), "view#info/VISAR"],
     )
 
     dark = np.full((3, 4), 20, dtype=np.uint16)
@@ -176,15 +185,42 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
         exposures[kind] = out[prefix + "intensity"]
         if kind == "preshot":
             assert PREFIX + "shockFraction" not in out
+            assert PREFIX + "shotVsScaledPreshot" not in out
     fraction = out[PREFIX + "shockFraction"]
     assert fraction == pytest.approx(0.5, abs=1e-5)
     scaled = out[PREFIX + "scaledPreshot"]
     assert scaled.attrs["preshot_train_id"] == 102
     assert scaled.attrs["shot_train_id"] == 103
     np.testing.assert_array_equal(scaled, fraction * exposures["preshot"])
+    overlay = out[PREFIX + "shotVsScaledPreshot"]
+    q = scaled.dims[0]
+    assert overlay.dims == ("Trace", q)
+    assert overlay.Trace.values.tolist() == ["Shot", "Scaled preshot"]
+    np.testing.assert_array_equal(overlay[q], scaled[q])
+    np.testing.assert_array_equal(overlay.sel(Trace="Shot"), exposures["shot"])
+    np.testing.assert_array_equal(overlay.sel(Trace="Scaled preshot"), scaled)
+    assert overlay.attrs["preshot_train_id"] == 102
+    assert overlay.attrs["shot_train_id"] == 103
+    assert overlay.attrs["multiplier"] == fraction
+    html = out["view#info/VISAR"]
+    assert "VAREX1 available (2 darks), VAREX2 available (2 darks)" in html
+    assert "Preshot train 102 · Scale ×0.5000" in html
     np.testing.assert_array_equal(
         out[PREFIX + "difference"], exposures["shot"] - scaled
     )
+
+    # The next replay lap reuses the train IDs and has its own dark correction.
+    send(1, 100, 4, event(100, panel1=dark + 10, panel2=dark + 10))
+    out = send(
+        0, 103, 5, event(103, panel1=dark + 10 + pattern, panel2=dark + 10, shot=True)
+    )
+    assert out[PREFIX + "shot/trainId"] == 103
+    assert tuple(out[PREFIX + "shot/varex1"].attrs["dark_train_ids"]) == (100,)
+    np.testing.assert_array_equal(out[PREFIX + "shot/varex1"], pattern)
+    assert PREFIX + "shockFraction" not in out
+    assert PREFIX + "shotVsScaledPreshot" not in out
+    assert "VAREX1 available (1 darks)" in out["view#info/VISAR"]
+    assert "No fitted preshot" in out["view#info/VISAR"]
 
 
 def test_live_integration_leaves_other_trains_free_and_preserves_runs(

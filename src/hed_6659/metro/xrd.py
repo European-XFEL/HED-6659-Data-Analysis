@@ -6,13 +6,13 @@
 import logging
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from weakref import finalize
 
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from ..xrd.panel import VAREX_SOURCES
-from ..xrd.stream import XRDStream
+from ..varex_sources import VAREX_SOURCES
 from .visar import (
     DIPOLE_TRIGGER,
     FEL_TRAINS,
@@ -39,6 +39,13 @@ def _attrs(result):
         "kind": result.kind,
         "sample": result.sample,
     }
+
+
+def _panel_status(result):
+    return ", ".join(
+        f"{name} {panel.status} ({len(panel.dark_train_ids)} darks)"
+        for name, panel in result.panels.items()
+    )
 
 
 def _panel_image(result, detector):
@@ -102,10 +109,7 @@ class _ExposureViews(ViewGroup):
 
     @View.Scalar_Reduce(name="{prefix}status")
     def status(result: "{prefix}measurement"):
-        return ", ".join(
-            f"{name} {panel.status} ({len(panel.dark_train_ids)} darks)"
-            for name, panel in result.panels.items()
-        )
+        return _panel_status(result)
 
     @View.Image_Reduce(name="{prefix}varex1")
     def varex1(result: "{prefix}measurement"):
@@ -165,7 +169,8 @@ class VAREX(ViewGroup):
 
     def __init__(self, calibration_file, *, replay_run=None):
         self.replay_run = replay_run
-        self.stream = XRDStream(calibration_file)
+        self.last_replay_sequence = None
+        self.calibration_file = calibration_file
         self.worker = None
         self.pending = deque()
         panel1 = VAREX_SOURCES["VAREX1"] + "[data.image.pixels]"
@@ -177,11 +182,18 @@ class VAREX(ViewGroup):
         _ExposureViews("preshot")
         _ExposureViews("shot")
 
+    @cached_property
+    def stream(self):
+        from ..xrd.stream import XRDStream
+
+        return XRDStream(self.calibration_file)
+
     @View.Compute_Reduce(name="VAREX/event", hidden=True, skip_empty=False)
     def analyze(
         self,
         tid: "internal#train_id",
         context: "internal#context",
+        sequence_id: "internal#sequence_id" = None,
         panel1: "{panel1}" = None,
         panel2: "{panel2}" = None,
         run_number: RUN_NUMBER = None,
@@ -197,6 +209,16 @@ class VAREX(ViewGroup):
             # A full-size integration can queue later recorded trains for several
             # seconds. Preserve their outputs, including other instruments' views.
             context.max_transfer_time = float("inf")
+            if sequence_id is not None:
+                # The file runner advances sequence IDs when train IDs wrap.
+                if (
+                    self.last_replay_sequence is not None
+                    and sequence_id <= self.last_replay_sequence
+                ):
+                    return None
+                self.last_replay_sequence = sequence_id
+                if self.stream.last_train_id is not None and tid < self.stream.last_train_id:
+                    self.stream.reset()
         run = self.replay_run if self.replay_run is not None else run_number
         exposure = self.stream.capture(
             run,
@@ -244,6 +266,17 @@ class VAREX(ViewGroup):
         if isinstance(event, str):
             return event
 
+    @View.Compute_Reduce(name="VAREX/shotInfo", hidden=True)
+    def shot_info(analysis: "VAREX/analysis"):
+        result, fit = analysis
+        if result.kind == "shot":
+            return {
+                **_attrs(result),
+                "status": _panel_status(result),
+                "preshot_train_id": fit.preshot_id if fit is not None else None,
+                "multiplier": fit.fraction if fit is not None else None,
+            }
+
     @View.Scalar_Reduce(name="VAREX/shockFraction")
     def shock_fraction(analysis: "VAREX/analysis"):
         _, fit = analysis
@@ -265,6 +298,16 @@ class VAREX(ViewGroup):
                     "multiplier": fit.fraction,
                 },
             )
+
+    @View.Vector_Reduce(name="VAREX/shotVsScaledPreshot")
+    def shot_vs_scaled_preshot(
+        shot: "VAREX/shot/intensity", scaled: "VAREX/scaledPreshot"
+    ):
+        return xr.concat(
+            (shot, scaled),
+            dim=xr.IndexVariable("Trace", ["Shot", "Scaled preshot"]),
+            join="exact",
+        ).assign_attrs(scaled.attrs, ylabel="Intensity [counts]")
 
     @View.Vector_Reduce(name="VAREX/difference")
     def difference(analysis: "VAREX/analysis", scaled: "VAREX/scaledPreshot"):

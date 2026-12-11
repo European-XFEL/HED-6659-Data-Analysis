@@ -16,7 +16,7 @@ def stages():
 
     with ExitStack() as exits:
 
-        def start(source, *, subscriptions):
+        def start(source, *, subscriptions, features=()):
             address = f"inproc://test-metro-{uuid4()}"
             reduce_address, output_address = address + "-reduce", address + "-output"
 
@@ -35,6 +35,7 @@ def stages():
                     source,
                     path=str(CONTEXT),
                     event_alias="train",
+                    features=features,
                     sr=runner,
                 )
                 internal["internal#context"] = ctx

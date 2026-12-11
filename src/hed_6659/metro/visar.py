@@ -8,16 +8,12 @@ from html import escape
 from pathlib import Path
 
 import numpy as np
-import toml
 import xarray as xr
 from metropc.context import View, ViewGroup
 
 from ..visar import OffsetWindow
 from ..visar.axes import _time_polynomial, space_axis_um, time_axis_ns
 from ..visar.devices import KEPLER_CAMERAS, VISAR_DEVICES
-from ..visar.image import build_dewarp_maps, correct_binned_image, correct_kepler_image
-from ..visar.metro_stream import FrameEvidence, ShotStream
-from ..visar.shock import ShockReference
 
 DIPOLE_TRIGGER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"
 FEL_TRIGGER = "HED_XTD6_PPU/MDL/PPU_TRIGGER.trainTrigger.sequenceStart"
@@ -53,6 +49,8 @@ def _shutter_open(is_open, bits):
 
 @lru_cache(maxsize=8)
 def _dewarp(map_path, shape):
+    from ..visar.image import build_dewarp_maps
+
     return build_dewarp_maps(np.loadtxt(map_path, delimiter=","), shape)
 
 
@@ -64,7 +62,9 @@ def _display(image, downsample, *, time=None, space=None, breakout=None):
     if time is not None and fel is not None and np.isfinite(fel):
         vlines[fel] = f"FEL ({fel:.3f} ns)"
     if time is not None and breakout is not None:
-        vlines[breakout] = f"VISAR breakout ({breakout:.3f} ns)"
+        # Metro anchors every vertical-line label at the top of the image.
+        first_row = vlines.get(breakout, "") + "\n" if vlines else ""
+        vlines[breakout] = f"{first_row}VISAR breakout ({breakout:.3f} ns)"
         attrs["breakout_ns"] = breakout
     if vlines:
         attrs["vlines"] = vlines
@@ -155,24 +155,15 @@ class StreakCamera(ViewGroup):
         # is missing, so a second observation can still make a shot ambiguous.
         if np.ndim(image) != 2 or not image.size:
             return None
-        corrected = True
         calibration_issue = None
-        if self.camera in KEPLER_CAMERAS:
-            filename = self._calibration("transformationMaps", sweep)
-            directory = self.calibration.get("dirTransformationMaps")
-            if filename is not None and directory is not None:
-                path = Path(directory) / filename
-                try:
-                    maps = _dewarp(path, image.shape)
-                except OSError as exc:
-                    calibration_issue = str(exc)
-                else:
-                    image = correct_kepler_image(image, *maps)
-            else:
-                calibration_issue = "No transformation map for this sweep"
-            corrected = calibration_issue is None
-        else:
-            image = correct_binned_image(image)
+        try:
+            image = self._correct(image, sweep)
+        except ModuleNotFoundError as exc:
+            if exc.name != "cv2":
+                raise
+            calibration_issue = "OpenCV is unavailable in the Metro worker"
+        except OSError as exc:
+            calibration_issue = str(exc)
         return xr.DataArray(
             image,
             attrs={
@@ -180,10 +171,22 @@ class StreakCamera(ViewGroup):
                 "recorded_train_id": int(tid),
                 "sweep_ns": sweep,
                 "sweep_delay_ns": sweep_delay,
-                "corrected": corrected,
+                "corrected": calibration_issue is None,
                 "calibration_issue": calibration_issue,
             },
         )
+
+    def _correct(self, image, sweep):
+        from ..visar.image import correct_binned_image, correct_kepler_image
+
+        if self.camera not in KEPLER_CAMERAS:
+            return correct_binned_image(image)
+        filename = self._calibration("transformationMaps", sweep)
+        directory = self.calibration.get("dirTransformationMaps")
+        if filename is None or directory is None:
+            raise FileNotFoundError("No transformation map for this sweep")
+        maps = _dewarp(Path(directory) / filename, image.shape)
+        return correct_kepler_image(image, *maps)
 
     def calibrated(self, image, timing):
         """Calibrate with frame-local sweep data and trigger-local laser delay."""
@@ -292,11 +295,12 @@ class StreakCamera(ViewGroup):
     def info(shot: "{prefix}shot"):
         attrs = shot.attrs
         rows = [
-            f"Run {attrs['run_id']}",
             f"Trigger train ID {attrs['trigger_train_id']}",
             f"Recorded train ID {attrs['recorded_train_id']}",
             f"Train ID offset {attrs['train_id_offset']:+}",
         ]
+        if attrs["run_id"] is not None:
+            rows.insert(0, f"Run {attrs['run_id']}")
         if attrs.get("sample"):
             rows.append(f"Sample {escape(attrs['sample'])}")
         if attrs.get("calibration_issue"):
@@ -352,20 +356,37 @@ class VISARCamera(StreakCamera):
 class VISARShotViews(ViewGroup):
     """Resolve shot provenance and pooled shock times in Metro's reduce stage."""
 
-    def __init__(self, cameras, windows, *, sample_source, replay_run=None):
+    font_size_pt: Parameter = 24
+
+    def __init__(
+        self,
+        cameras,
+        windows,
+        *,
+        profiles,
+        sample_source,
+        replay_run=None,
+        replay=False,
+    ):
         self.cameras = cameras
         self.windows = windows
+        self.profile_windows = {profile.scope: profile.windows for profile in profiles}
         self.replay_run = replay_run
+        self.replay = replay or replay_run is not None
         self.run_id = None
         self.last_train_id = None
+        self.last_sequence_id = None
         self.stream = None
+        self.profile_streams = {}
         self.run_windows = None
         self.fel_sequences = {}
         self.fel_max_offset = 0
         self.references = {}
         self.new_references = {}
         self.shutter_frames = {}
-        super().__init__(sample_source=sample_source)
+        self.summary = None
+        self.varex_summary = {}
+        super().__init__(prefix="info/VISAR/", sample_source=sample_source)
 
     @staticmethod
     def _reference_key(camera, frame):
@@ -378,6 +399,8 @@ class VISARShotViews(ViewGroup):
         )
 
     def _on_unclaimed(self, camera, train_id, evidence):
+        from ..visar.shock import ShockReference
+
         frame = evidence.payload
         if frame.attrs["shutter_open"] is True:
             self.shutter_frames[camera] = frame
@@ -399,6 +422,8 @@ class VISARShotViews(ViewGroup):
             self.new_references[camera] = frame
 
     def _analyze(self, camera, evidence, timing):
+        from ..visar.metro_stream import FrameEvidence
+
         frame = evidence.payload
         tid = frame.attrs["recorded_train_id"]
         trigger_id = timing["trigger_train_id"]
@@ -417,7 +442,9 @@ class VISARShotViews(ViewGroup):
     def associate(
         self,
         tid: "internal#train_id",
+        sequence_id: "internal#sequence_id" = None,
         frames: "view#[by-name]*/frame" = None,
+        waveforms: "view#[by-name]DiPOLE/*/waveform" = None,
         run_id: RUN_NUMBER = None,
         dipole: DIPOLE_TRIGGER = None,
         fel: FEL_TRIGGER = None,
@@ -430,20 +457,30 @@ class VISARShotViews(ViewGroup):
         rate: BUNCH_RATE = None,
         sample: "{sample_source}" = None,
     ):
+        from hed_6659.visar.metro_stream import FrameEvidence, ShotStream
+
         tid = int(tid)
         if self.replay_run is not None:
             run_id = self.replay_run
-        if (
-            run_id is None
-            or self.last_train_id is not None
-            and tid <= self.last_train_id
-        ):
+        if self.replay and sequence_id is not None:
+            # The file runner advances sequence IDs even when train IDs wrap.
+            if self.last_sequence_id is not None and sequence_id <= self.last_sequence_id:
+                return None
+            self.last_sequence_id = sequence_id
+        if run_id is None:
+            if not self.replay:
+                return None
+            run_id = self.run_id
+        rewind = self.last_train_id is not None and tid < self.last_train_id
+        if tid == self.last_train_id or (rewind and not self.replay):
             return None
         self.last_train_id = tid
-        run_id = int(run_id)
-        if run_id != self.run_id:
+        run_id = None if run_id is None else int(run_id)
+        if self.stream is None or run_id != self.run_id or rewind:
             self.run_id = run_id
             self.references.clear()
+            self.summary = None
+            self.varex_summary.clear()
             self.run_windows = self.windows(run_id)
             self.fel_max_offset = max(
                 0,
@@ -462,6 +499,11 @@ class VISARShotViews(ViewGroup):
                 analyze=self._analyze,
                 on_unclaimed=self._on_unclaimed,
             )
+            # Scope readout delays must not hold up the camera outputs.
+            self.profile_streams = {
+                scope: ShotStream({scope: windows})
+                for scope, windows in self.profile_windows.items()
+            }
         self.new_references = {}
         self.shutter_frames = {}
         shutter_open = _shutter_open(shutter, shutter_bits)
@@ -523,9 +565,17 @@ class VISARShotViews(ViewGroup):
             trigger_payload=trigger_timing,
             run_id=run_id,
         )
-        if shots or self.new_references or self.shutter_frames:
+        profile_shots = {}
+        for scope, stream in self.profile_streams.items():
+            waveform = (waveforms or {}).get(f"{scope}/waveform")
+            captures = {} if waveform is None else {scope: FrameEvidence(payload=waveform)}
+            matches = stream.advance(tid, trigger_id=trigger_id, frames=captures, run_id=run_id)
+            if matches:
+                profile_shots[scope] = matches[-1]
+        if shots or profile_shots or self.new_references or self.shutter_frames:
             return {
                 "shots": shots,
+                "profile_shots": profile_shots,
                 "references": self.new_references,
                 "shutter_frames": self.shutter_frames,
             }
@@ -565,6 +615,43 @@ class VISARShotViews(ViewGroup):
         if rows:
             return "<br>".join(rows)
 
+    @View.Scalar_Reduce(name="info/VISAR", skip_empty=False)
+    def shot_info(
+        self,
+        result: "VISAR/association" = None,
+        xrd: "view#[by-name]VAREX/shotInfo*" = None,
+    ):
+        from hed_6659.metro.shot_summary import render_shot, render_varex
+
+        updated = bool(result and result["shots"])
+        if updated:
+            shot = result["shots"][-1]
+            self.summary = (
+                shot.trigger_id,
+                render_shot(shot, font_size_pt=self.font_size_pt),
+            )
+        if self.summary is None and not xrd:
+            return None
+
+        visible_id = self.summary[0] if self.summary is not None else 0
+        info = (xrd or {}).get("VAREX/shotInfo")
+        if (
+            info is not None
+            and info["run_number"] == self.run_id
+            and info["train_id"] >= visible_id
+        ):
+            self.varex_summary[info["train_id"]] = info
+            updated |= info["train_id"] == visible_id
+        if self.summary is not None and updated:
+            self.varex_summary = {
+                tid: data for tid, data in self.varex_summary.items() if tid >= visible_id
+            }
+            info = self.varex_summary.get(visible_id)
+            html = self.summary[1]
+            if info is not None:
+                html += render_varex(info, font_size_pt=self.font_size_pt)
+            return html
+
 
 def proposal_windows(proposal, run_id):
     """Inclusive camera tag offsets relative to the physical DiPOLE trigger."""
@@ -587,14 +674,28 @@ def proposal_windows(proposal, run_id):
     return {camera: (OffsetWindow(*limits),) for camera, limits in offsets.items()}
 
 
+def _load_calibration(calibration_file):
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import toml
+
+        return toml.load(calibration_file)
+
+    with open(calibration_file, "rb") as file:
+        return tomllib.load(file)
+
+
 def streak_views(
     proposal,
     calibration_file,
     *,
     channel="output",
     replay_run=None,
+    replay=False,
     camera_windows=None,
     sample_source=None,
+    profiles=(),
 ):
     """Install the calibrated streak cameras and shot views for a proposal.
 
@@ -602,6 +703,8 @@ def streak_views(
     name to a sequence of inclusive ``OffsetWindow`` objects. For a new
     proposal, supply both `camera_windows` and `sample_source` along with the
     correct calibration TOML. `sample_source` is a Karabo property path.
+    Set `replay` for a single recorded run without a DAQ run number.
+    Pass instantiated DiPOLE `profiles` to associate their traces with shots.
     """
     if camera_windows is None:
         windows = partial(proposal_windows, proposal)
@@ -618,7 +721,7 @@ def streak_views(
         }.get(proposal)
         if sample_source is None:
             raise ValueError(f"Set sample_source for HED proposal {proposal}")
-    config = toml.load(calibration_file)
+    config = _load_calibration(calibration_file)
     cameras = {
         camera: (VISARCamera if camera != "SOP" else StreakCamera)(
             camera, {**config["global"], **config[camera]}, channel=channel
@@ -628,6 +731,8 @@ def streak_views(
     return VISARShotViews(
         cameras,
         windows,
+        profiles=profiles,
         sample_source=sample_source,
         replay_run=replay_run,
+        replay=replay,
     )
