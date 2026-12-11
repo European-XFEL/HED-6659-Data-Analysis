@@ -1125,9 +1125,16 @@ _CAMERA_CLASSES = {
 class _VISARRun:
     """Share corrected camera images and the per-shot breakout analysis within a run."""
 
-    def __init__(self, run, config_file, *, camera_windows=None, dipole_windows=None):
+    def __init__(
+        self, run, config_file, *, camera_windows=None, dipole_windows=None,
+        camera_names=None,
+    ):
         self.run = run
         self.config_file = config_file
+        self.camera_names = tuple(VISAR_DEVICES if camera_names is None else camera_names)
+        unknown = set(self.camera_names) - VISAR_DEVICES.keys()
+        if unknown:
+            raise ValueError(f"Unknown VISAR cameras: {', '.join(sorted(unknown))}")
         self.dipole_windows = dipole_offset_windows(dipole_windows)
         self.camera_windows = {}
         for name, windows in (camera_windows or {}).items():
@@ -1146,8 +1153,8 @@ class _VISARRun:
     def recorded_camera_names(self):
         return (
             name
-            for name, device in VISAR_DEVICES.items()
-            if device["detector"][0] in self.run.instrument_sources
+            for name in self.camera_names
+            if VISAR_DEVICES[name]["detector"][0] in self.run.instrument_sources
         )
 
     @cached_property
@@ -1166,20 +1173,33 @@ class _VISARRun:
 
 
 def save_visar_run(
-    proposal, run_number, config_file, output, *, camera_windows=None, dipole_windows=None
+    proposal, run_number, config_file, output, *, camera_windows=None,
+    dipole_windows=None, camera_names=None,
 ):
-    """Write products for recorded cameras using the same windows as VISAR()."""
+    """Write products for recorded cameras using the same windows as VISAR().
+
+    Set ``camera_names`` to select the cameras to export and pool for shock
+    detection. Return the successfully exported cameras and the cameras that
+    failed as two tuples of camera names.
+    """
     cameras = _VISARRun(
         open_run(proposal, run_number), config_file,
         camera_windows=camera_windows, dipole_windows=dipole_windows,
+        camera_names=camera_names,
     )
+    saved = []
+    failed = []
     for name in cameras.recorded_camera_names():
         try:
             cameras.camera(name).save(output)
         except Exception:
             log.warning("%s processing failed", name, exc_info=True)
+            failed.append(name)
         else:
             log.info("%s processed successfully", name)
+            saved.append(name)
+
+    return tuple(saved), tuple(failed)
 
 
 def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_windows=None):

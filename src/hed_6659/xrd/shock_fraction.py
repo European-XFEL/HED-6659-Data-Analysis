@@ -1,6 +1,57 @@
+import logging
+from dataclasses import dataclass
+
 import numpy as np
 from matplotlib.figure import Figure
+from pyFAI.containers import Integrate1dResult
 from scipy.optimize import minimize
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, eq=False)
+class ShockFraction:
+    preshot_id: int
+    shot_id: int
+    fraction: float
+    preshot: Integrate1dResult
+
+
+class PreshotFit:
+    """Fit shots against the latest FEL-only preshot in one run."""
+
+    def __init__(self):
+        self._preshot_id = None
+        self._preshot = None
+
+    def update(
+        self, train_id: int, kind: str, lineout: Integrate1dResult | None
+    ) -> ShockFraction | None:
+        """Consume trains in increasing ID order, including ones missing a lineout."""
+        if kind == "preshot":
+            self._preshot_id, self._preshot = train_id, lineout
+            return None
+        if kind != "shot":
+            raise ValueError(f"Unknown XRD train kind {kind!r}")
+        if self._preshot is None or lineout is None:
+            log.info("No preshot/shot lineout pair for shot %s", train_id)
+            return None
+        if not np.array_equal(self._preshot.radial, lineout.radial):
+            log.warning(
+                "Different q grids for preshot %s and shot %s", self._preshot_id, train_id
+            )
+            return None
+        try:
+            fraction = estimate_shock_fraction(
+                self._preshot.intensity, lineout.intensity
+            )
+        except ValueError as exc:
+            log.warning(
+                "Skipping fit for preshot %s and shot %s: %s",
+                self._preshot_id, train_id, exc,
+            )
+            return None
+        return ShockFraction(self._preshot_id, train_id, fraction, self._preshot)
 
 
 def estimate_shock_fraction(preshot, shot):

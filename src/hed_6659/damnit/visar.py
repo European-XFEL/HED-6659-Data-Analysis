@@ -14,25 +14,51 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 
 from hed_6659.visar import VISAR as build_visar
 from hed_6659.visar import VISAR_DEVICES, OffsetWindow
+from hed_6659.visar.devices import KEPLER_CAMERAS
+
+_FEL_COLOR = "#E76AFF"
+
+
+def _crop_kepler_frames(frames):
+    """Keep the shared nonzero extent in corrected row and column coordinates."""
+    images = frames.image
+    row, column = images.dims[-2:]
+    occupied = images.any("trainId")
+    indexers = {}
+    roi = {}
+    for axis, dim, other in (("row", row, column), ("column", column, row)):
+        occupied_indices = np.flatnonzero(occupied.any(other).values)
+        start, stop = 0, images.sizes[dim]
+        if occupied_indices.size:
+            start = int(occupied_indices[0])
+            stop = int(occupied_indices[-1]) + 1
+        indexers[dim] = slice(start, stop)
+        roi[f"roi_{axis}_start"] = start
+        roi[f"roi_{axis}_stop"] = stop
+
+    cropped = frames.isel(indexers).assign_attrs(roi)
+    cropped["image"] = cropped.image.assign_attrs(roi)
+    return cropped
 
 
 def _frame_image(frame, *, steps=(1, 1), suffix=""):
     axes = {}
     for axis, pixel_axis, size, step in zip(
-        ("Space", "Time"), ("camera_row", "camera_column"), frame.image.shape, steps
+        ("Space", "Time"), ("row", "column"), frame.image.shape, steps
     ):
         calibrated = frame[f"{axis.lower()}_axis"]
         if np.isfinite(calibrated.values).all():
             dim = axis + suffix
             axes[dim] = xr.Variable(dim, calibrated.values[::step], calibrated.attrs)
         else:
-            dim = pixel_axis + suffix
+            start = frame.image.attrs.get(f"roi_{pixel_axis}_start", 0)
+            dim = f"camera_{pixel_axis}{suffix}"
             axes[dim] = xr.Variable(
                 dim,
-                np.arange(0, size, step),
+                np.arange(start, start + size, step),
                 {
                     "units": "pixel",
-                    "long_name": pixel_axis.replace("_", " ").capitalize(),
+                    "long_name": f"Camera {pixel_axis}",
                 },
             )
     return xr.DataArray(
@@ -69,15 +95,16 @@ def _annotate_shot(image, quantities):
     marks = annotate(image)
     fel = quantities.fel.item()
     breakout = quantities.breakout.item()
+    has_fel = np.isfinite(fel)
     text = []
     if image[x].attrs["units"] == "ns":
-        if np.isfinite(fel):
+        if has_fel:
             marks.rule(
                 x,
                 fel,
                 id="fel",
                 label=f"FEL {fel:.3f} ns",
-                stroke_color="#E76AFF",
+                stroke_color=_FEL_COLOR,
                 stroke_width=2,
             )
         if np.isfinite(breakout):
@@ -86,13 +113,14 @@ def _annotate_shot(image, quantities):
                 breakout,
                 id="breakout",
                 label=f"Breakout {breakout:.3f} ns",
+                label_style={"offset": [4, -22]} if has_fel else None,
                 stroke_color="#FFEA4D",
                 stroke_dash="dashdot",
                 stroke_width=2,
             )
-            if np.isfinite(fel):
+            if has_fel:
                 text.append(
-                    ("breakout_delta", f"Δt (breakout − FEL) {breakout - fel:+.3f} ns")
+                    ("breakout_delta", f"Δt (FEL − breakout) {fel - breakout:+.3f} ns")
                 )
 
     for name, title, default_unit in (
@@ -135,6 +163,40 @@ def _shot_image(frame, quantities, *, separate_axes=False):
     return image
 
 
+def _shot_cell(image, fel):
+    """Use a FEL-marked thumbnail for the table and keep the calibrated image."""
+    cell = Cell(image)
+    time = image[image.dims[1]]
+    if not time.size or time.attrs["units"] != "ns" or not np.isfinite(fel):
+        return cell
+
+    times = time.values
+    columns = np.arange(times.size)
+    if times[0] > times[-1]:
+        times = times[::-1]
+        columns = columns[::-1]
+    if not times[0] <= fel <= times[-1] or np.any(np.diff(times) <= 0):
+        return cell
+    column = np.interp(fel, times, columns)
+
+    from matplotlib.figure import Figure
+
+    # Match DAMNIT's image thumbnail layout and contrast.
+    figure = Figure(figsize=(1, 1), dpi=300)
+    ax = figure.add_axes((0, 0, 1, 1))
+    pixels = image.fillna(0)
+    vmin, vmax = np.nanquantile(pixels, [0.01, 0.99])
+    raster = pixels.plot.imshow(
+        ax=ax, vmin=vmin, vmax=vmax, add_colorbar=False, add_labels=False
+    )
+    # imshow renders equal-width columns even for a nonlinear sweep calibration.
+    left, right, _, _ = raster.get_extent()
+    ax.axvline(left + (right - left) * (column + 0.5) / time.size, color=_FEL_COLOR)
+    ax.set_axis_off()
+    cell.summary_value = Cell(figure).get_summary()
+    return cell
+
+
 def _quantity_cell(values):
     """Use the first finite shot for the table, or a reference if needed."""
     is_shot = values.type.values == "shot"
@@ -152,6 +214,11 @@ class VISAR:
     recorded train ID identifies each camera frame. For shots linked to a
     physical trigger, ``train_id_offset`` is the recorded ID minus
     ``trigger_train_id``.
+
+    KEPLER exports share a crop that retains the nonzero pixels across the
+    run's selected frames. The ``roi_row_start``, ``roi_row_stop``,
+    ``roi_column_start`` and ``roi_column_stop`` attributes give zero-based,
+    half-open bounds in the full corrected image.
     """
 
     camera: str
@@ -182,7 +249,10 @@ class VISAR:
 
     @Variable(transient=True)
     def frames(self, run, analysis: "self#analysis"):
-        return analysis.frame_data()
+        frames = analysis.frame_data()
+        if self.camera in KEPLER_CAMERAS and frames.sizes["trainId"]:
+            return _crop_kepler_frames(frames)
+        return frames
 
     @Variable(title="Frame selection")
     def selection(self, run, analysis: "self#analysis"):
@@ -192,7 +262,7 @@ class VISAR:
 
     @Variable(title="Shot")
     def shot(self, run, frames: "self#frames", analysis: "self#analysis"):
-        """Return full-resolution annotated images with calibrated axes.
+        """Return annotated images with calibrated axes at native pixel spacing.
 
         A single shot is a DataArray. For multiple shots, the Dataset holds one
         annotated image per recorded ID so each keeps its own axes and marks.
@@ -222,7 +292,9 @@ class VISAR:
             quantities["breakout"] = np.nan
 
         if count == 1:
-            return _shot_image(shots.isel(trainId=0), quantities.isel(trainId=0))
+            measured_shot = quantities.isel(trainId=0)
+            image = _shot_image(shots.isel(trainId=0), measured_shot)
+            return _shot_cell(image, measured_shot.fel.item())
         # An explicit DAMNIT preview would mask the Dataset's shot selector in tinmad.
         return Cell(
             xr.Dataset(
@@ -248,13 +320,13 @@ class VISAR:
             steps = tuple((size + 511) // 512 for size in frame.image.shape)
             return Cell(references, preview=_frame_image(frame, steps=steps))
 
-    @Variable(title="Sweep time")
+    @Variable(title="Sweep/time")
     def sweep_time(self, run, analysis: "self#analysis"):
         if analysis.dataset.sizes["trainId"]:
             analysis.sweep_time()
             return analysis.dataset["Sweep time"]
 
-    @Variable(title="Sweep delay", units="ns")
+    @Variable(title="Sweep/delay", units="ns")
     def sweep_delay(self, run, analysis: "self#analysis"):
         """Calibrated delays with the first finite shot as the table value."""
         if analysis.dataset.sizes["trainId"]:
@@ -282,14 +354,10 @@ class VISAR:
 
     @Variable(title="Shock times", units="ns")
     def shocks(self, run, analysis: "self#analysis"):
+        """Store all shot shocks and summarize the first available breakout."""
         values = self._shot_shocks(analysis)
         if values is not None:
-            count = np.count_nonzero(np.isfinite(values.values))
-            return Cell(values, summary_value=f"{count} confirmed")
-
-    @Variable(title="Breakout time", units="ns")
-    def breakout_time(self, run, analysis: "self#analysis"):
-        """First confirmed shock time for each shot, in nanoseconds."""
-        values = self._shot_shocks(analysis)
-        if values is not None:
-            return _quantity_cell(values.isel({"Shock time": 0}, drop=True))
+            first_shocks = values.isel({"Shock time": 0}).values
+            finite = first_shocks[np.isfinite(first_shocks)]
+            if finite.size:
+                return Cell(values, summary_value=finite[0])

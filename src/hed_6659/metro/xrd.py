@@ -1,0 +1,327 @@
+"""Metro views for the calibrated two-panel VAREX setup on proposal 6659."""
+
+# Metro resolves the annotations as detector, control and view paths.
+# ruff: noqa: F821
+
+import logging
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
+from weakref import finalize
+
+import xarray as xr
+from metropc.context import View, ViewGroup
+
+from ..varex_sources import VAREX_SOURCES
+from .daq import ACQUISITION, RUN_NUMBER
+from .visar import (
+    DIPOLE_TRIGGER,
+    FEL_TRAINS,
+    FEL_TRIGGER,
+    SHUTTER,
+    SHUTTER_BITS,
+    _shutter_open,
+    _text,
+)
+
+MASTER_PPU = "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU.sequenceStart"
+SAMPLE = "COMP_HED_IA2_DLC/MDL/DlcSampleMover.sampleName"
+_Q = "q [Å⁻¹]"
+_AZIMUTH = "Azimuth [°]"
+_PIXELS = ("Row [px]", "Column [px]")
+log = logging.getLogger(__name__)
+
+
+def _attrs(result):
+    return {
+        "train_id": result.train_id,
+        "run_number": result.run_number,
+        "kind": result.kind,
+        "sample": result.sample,
+    }
+
+
+def _panel_status(result):
+    return ", ".join(
+        f"{name} {panel.status} ({len(panel.dark_train_ids)} darks)"
+        for name, panel in result.panels.items()
+    )
+
+
+def _panel_image(result, detector):
+    panel = result.panels[detector]
+    if panel.image is not None:
+        return xr.DataArray(
+            panel.image,
+            dims=_PIXELS,
+            name=detector,
+            attrs={
+                **_attrs(result),
+                "units": "counts",
+                "dark_train_ids": panel.dark_train_ids,
+            },
+        )
+
+
+def _curve(values, q, name, attrs, units="counts"):
+    # The Metro client transports dimension names but drops coordinate attributes.
+    return xr.DataArray(
+        values,
+        dims=_Q,
+        coords={_Q: q},
+        name=name,
+        attrs={**attrs, "units": units},
+    )
+
+
+def _cake_image(result, field, name, units):
+    cake = result.cake
+    if cake is not None:
+        return xr.DataArray(
+            getattr(cake, field),
+            dims=(_AZIMUTH, _Q),
+            coords={_AZIMUTH: cake.azimuthal, _Q: cake.radial},
+            name=name,
+            attrs={**_attrs(result), "units": units},
+        )
+
+
+class _ExposureViews(ViewGroup):
+    """Select and display products belonging to one physical exposure role."""
+
+    def __init__(self, kind):
+        self.kind = kind
+        super().__init__(prefix=f"VAREX/{kind}/")
+
+    @View.Compute_Reduce(name="{prefix}measurement", hidden=True)
+    def measurement(self, analysis: "VAREX/analysis"):
+        result, _ = analysis
+        if result.kind == self.kind:
+            return result
+
+    @View.Scalar_Reduce(name="{prefix}trainId")
+    def train_id(result: "{prefix}measurement"):
+        return result.train_id
+
+    @View.Scalar_Reduce(name="{prefix}runNumber")
+    def run_number(result: "{prefix}measurement"):
+        return result.run_number
+
+    @View.Scalar_Reduce(name="{prefix}status")
+    def status(result: "{prefix}measurement"):
+        return _panel_status(result)
+
+    @View.Image_Reduce(name="{prefix}varex1")
+    def varex1(result: "{prefix}measurement"):
+        return _panel_image(result, "VAREX1")
+
+    @View.Image_Reduce(name="{prefix}varex2")
+    def varex2(result: "{prefix}measurement"):
+        return _panel_image(result, "VAREX2")
+
+    @View.Image_Reduce(name="{prefix}projection")
+    def projection(result: "{prefix}measurement"):
+        if result.projected is not None:
+            return xr.DataArray(
+                result.projected,
+                dims=_PIXELS,
+                name="Virtual detector",
+                attrs={**_attrs(result), "units": "counts"},
+            )
+
+    @View.Image_Reduce(name="{prefix}cake")
+    def cake(result: "{prefix}measurement"):
+        return _cake_image(result, "intensity", "Intensity", "counts")
+
+    @View.Image_Reduce(name="{prefix}cakeCount")
+    def cake_count(result: "{prefix}measurement"):
+        return _cake_image(result, "count", "Contributing pixels", "pixels")
+
+    @View.Vector_Reduce(name="{prefix}intensity")
+    def intensity(result: "{prefix}measurement"):
+        line = result.lineout
+        if line is not None:
+            return _curve(line.intensity, line.radial, "Intensity", _attrs(result))
+
+    @View.Vector_Reduce(name="{prefix}count")
+    def count(result: "{prefix}measurement"):
+        line = result.lineout
+        if line is not None:
+            return _curve(
+                line.count, line.radial, "Contributing pixels", _attrs(result), "pixels"
+            )
+
+    @View.Vector_Reduce(name="{prefix}sigma")
+    def sigma(result: "{prefix}measurement"):
+        line = result.lineout
+        if line is not None:
+            return _curve(line.sigma, line.radial, "Sigma", _attrs(result))
+
+
+class VAREX(ViewGroup):
+    """Publish run-local VAREX exposures in Metro's ordered reduce stage.
+
+    Live frames arrive from the two DA routes used on proposal 6659. The
+    reducer snapshots each exposure and publishes completed integrations on
+    subsequent trains. With replay_run set, results are delivered on the
+    recorded exposure's own event.
+    """
+
+    def __init__(self, calibration_file, *, replay_run=None, proposal=6659):
+        self.replay_run = replay_run
+        self.proposal = proposal
+        self.last_replay_sequence = None
+        self.calibration_file = calibration_file
+        self.worker = None
+        self.pending = deque()
+        panel1 = VAREX_SOURCES["VAREX1"] + "[data.image.pixels]"
+        panel2 = VAREX_SOURCES["VAREX2"] + "[data.image.pixels]"
+        if replay_run is None:
+            panel1 += "@HED_DAQ_DATA/DA/10:output"
+            panel2 += "@HED_DAQ_DATA/DA/3:output"
+        super().__init__(panel1=panel1, panel2=panel2)
+        _ExposureViews("preshot")
+        _ExposureViews("shot")
+
+    @cached_property
+    def stream(self):
+        from ..xrd.stream import XRDStream
+
+        return XRDStream(self.calibration_file, proposal=self.proposal)
+
+    @View.Compute_Reduce(name="VAREX/event", hidden=True, skip_empty=False)
+    def analyze(
+        self,
+        tid: "internal#train_id",
+        context: "internal#context",
+        sequence_id: "internal#sequence_id" = None,
+        panel1: "{panel1}" = None,
+        panel2: "{panel2}" = None,
+        run_number: RUN_NUMBER = None,
+        daq: ACQUISITION = None,
+        dipole_start: DIPOLE_TRIGGER = None,
+        fel_start: MASTER_PPU = None,
+        ppu_start: FEL_TRIGGER = None,
+        ppu_count: FEL_TRAINS = None,
+        shutter: SHUTTER = None,
+        shutter_bits: SHUTTER_BITS = None,
+        sample: SAMPLE = None,
+    ):
+        if self.replay_run is not None:
+            # A full-size integration can queue later recorded trains for several
+            # seconds. Preserve their outputs, including other instruments' views.
+            context.max_transfer_time = float("inf")
+            if sequence_id is not None:
+                # The file runner advances sequence IDs when train IDs wrap.
+                if (
+                    self.last_replay_sequence is not None
+                    and sequence_id <= self.last_replay_sequence
+                ):
+                    return None
+                self.last_replay_sequence = sequence_id
+                if self.stream.last_train_id is not None and tid < self.stream.last_train_id:
+                    self.stream.reset()
+        run = self.replay_run if self.replay_run is not None else run_number
+        daq_snapshot = (daq or {}).get("DAQ/acquisition")
+        acquisition = daq_snapshot[0] if daq_snapshot else None
+        if acquisition is not None and tid == acquisition[2]:
+            self.stream.reset()
+        exposure = self.stream.capture(
+            run,
+            int(tid),
+            proposal=acquisition[0] if acquisition is not None else self.proposal,
+            panel1=panel1,
+            panel2=panel2,
+            dipole_start=dipole_start,
+            fel_start=fel_start,
+            ppu_start=ppu_start,
+            ppu_count=ppu_count,
+            shutter_open=_shutter_open(shutter, shutter_bits),
+            sample="-" if sample is None else _text(sample),
+        )
+        if self.replay_run is not None:
+            if exposure is not None:
+                return self.stream.analyze(exposure)
+            return None
+
+        if exposure is not None:
+            if self.worker is None:
+                self.worker = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="varex"
+                )
+                # Context reloads retire their pending jobs. An already-running
+                # integration can finish using the old context's own state.
+                finalize(self, self.worker.shutdown, wait=False, cancel_futures=True)
+            future = self.worker.submit(self.stream.analyze, exposure)
+            self.pending.append((exposure.run_number, exposure.train_id, future))
+
+        if self.pending and self.pending[0][2].done():
+            run, tid, future = self.pending.popleft()
+            try:
+                return future.result()
+            except Exception as exc:
+                log.exception("VAREX analysis failed for run %s, train %s", run, tid)
+                return f"Run {run}, train {tid}: {exc}"
+
+    @View.Compute_Reduce(name="VAREX/analysis", hidden=True)
+    def measurement(event: "VAREX/event"):
+        if not isinstance(event, str):
+            return event
+
+    @View.Scalar_Reduce(name="VAREX/analysisError")
+    def analysis_error(event: "VAREX/event"):
+        if isinstance(event, str):
+            return event
+
+    @View.Compute_Reduce(name="VAREX/shotInfo", hidden=True)
+    def shot_info(analysis: "VAREX/analysis"):
+        result, fit = analysis
+        if result.kind == "shot":
+            return {
+                **_attrs(result),
+                "status": _panel_status(result),
+                "preshot_train_id": fit.preshot_id if fit is not None else None,
+                "multiplier": fit.fraction if fit is not None else None,
+            }
+
+    @View.Scalar_Reduce(name="VAREX/shockFraction")
+    def shock_fraction(analysis: "VAREX/analysis"):
+        _, fit = analysis
+        if fit is not None:
+            return fit.fraction
+
+    @View.Vector_Reduce(name="VAREX/scaledPreshot")
+    def scaled_preshot(analysis: "VAREX/analysis"):
+        result, fit = analysis
+        if fit is not None:
+            return _curve(
+                fit.fraction * fit.preshot.intensity,
+                fit.preshot.radial,
+                "Scaled preshot",
+                {
+                    **_attrs(result),
+                    "preshot_train_id": fit.preshot_id,
+                    "shot_train_id": fit.shot_id,
+                    "multiplier": fit.fraction,
+                },
+            )
+
+    @View.Vector_Reduce(name="VAREX/shotVsScaledPreshot")
+    def shot_vs_scaled_preshot(
+        shot: "VAREX/shot/intensity", scaled: "VAREX/scaledPreshot"
+    ):
+        return xr.concat(
+            (shot, scaled),
+            dim=xr.IndexVariable("Trace", ["Shot", "Scaled preshot"]),
+            join="exact",
+        ).assign_attrs(scaled.attrs, ylabel="Intensity [counts]")
+
+    @View.Vector_Reduce(name="VAREX/difference")
+    def difference(analysis: "VAREX/analysis", scaled: "VAREX/scaledPreshot"):
+        result, _ = analysis
+        return _curve(
+            result.lineout.intensity - scaled.values,
+            result.lineout.radial,
+            "Shot − scaled preshot",
+            scaled.attrs,
+        )

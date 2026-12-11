@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Shock breakout detection for calibrated VISAR fringe images (P9316 SBO)."""
 
-import cv2
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.cluster.hierarchy import fcluster, linkage
@@ -18,6 +17,8 @@ _KEPLER_SIZE = 1024
 
 def _fringe_roi(reference):
     """Locate the central 98% of the Otsu-thresholded reference fringes."""
+    import cv2
+
     x, y, width, height = cv2.boundingRect((reference != 0).astype(np.uint8))
     if width == 0 or height == 0:
         return None
@@ -116,6 +117,8 @@ def _detector_image(frame, resize):
     if not np.isfinite(frame).all():
         return None
     if resize:
+        import cv2
+
         return cv2.resize(
             frame, (_KEPLER_SIZE, _KEPLER_SIZE), interpolation=cv2.INTER_LINEAR
         )

@@ -316,6 +316,40 @@ def test_batch_validates_windows_before_writing_any_camera(monkeypatch, tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
+def test_batch_selects_cameras_and_reports_partial_exports(monkeypatch, tmp_path):
+    selected = ("KEPLER1", "VISAR_2w")
+    recorded = (*selected, "SOP")
+    run = SimpleNamespace(
+        instrument_sources={visar.VISAR_DEVICES[name]["detector"][0] for name in recorded}
+    )
+    saved = []
+
+    def camera(session, name):
+        assert tuple(session.recorded_camera_names()) == selected
+
+        def save(output):
+            saved.append((name, output))
+            if name == "KEPLER1":
+                raise ValueError("invalid calibration")
+
+        return SimpleNamespace(save=save)
+
+    monkeypatch.setattr(visar, "open_run", lambda proposal, run_number: run)
+    for name in recorded:
+        monkeypatch.setitem(visar._CAMERA_CLASSES, name, camera)
+
+    assert visar.save_visar_run(
+        11658, 390, None, tmp_path, camera_names=selected
+    ) == (("VISAR_2w",), ("KEPLER1",))
+    assert saved == [(name, tmp_path) for name in selected]
+
+    run.instrument_sources.remove(visar.VISAR_DEVICES["KEPLER1"]["detector"][0])
+    selected = ("VISAR_2w",)
+    assert visar.save_visar_run(
+        11658, 390, None, tmp_path, camera_names=selected
+    ) == (selected, ())
+
+
 def test_cameras_pool_evidence_by_trigger_and_keep_their_own_frame_ids():
     names = ["KEPLER1", "VISAR_1w"]
     run = SimpleNamespace(
