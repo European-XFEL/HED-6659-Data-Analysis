@@ -1,4 +1,4 @@
-"""Ordered, run-local darks and fitted references for the 6659 VAREX stream."""
+"""Ordered, run-local darks and fitted references for the VAREX stream."""
 
 from dataclasses import dataclass
 from functools import cached_property
@@ -173,7 +173,9 @@ class XRDStream:
         if exposure.kind == "preshot":
             # A failed integration of this preshot must still supersede an older one.
             exposure.pairing.update(exposure.train_id, "preshot", None)
-        if all(panel.image is not None for panel in exposure.panels.values()):
+        if self.calibration_file is not None and all(
+            panel.image is not None for panel in exposure.panels.values()
+        ):
             result = self.geometry.analyze_panels(**measurement)
         else:
             result = XRDResult(**measurement, poni=None)

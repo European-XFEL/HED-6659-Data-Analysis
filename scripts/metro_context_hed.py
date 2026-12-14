@@ -1,0 +1,81 @@
+"""HED Metro context for KEPLER1, VISAR_1w, VISAR_2w and two VAREX panels.
+
+Live operation follows the DAQ proposal and run. View info/VISAR for the
+shot summary, <camera>/shot for each matched frame and VAREX/shot/varex1
+and varex2 for dark-corrected images. DAMNIT/enabled defaults to false.
+
+Set the following Metro parameters at startup and reload after changes.
+
+* visar_calibration_file accepts a TOML with [global], [KEPLER1],
+  [VISAR_1w] and [VISAR_2w]. Leave it empty for pixel coordinates.
+* varex_calibration_file accepts a TOML with poni, calibration and projection
+  under [VAREX]. Leave it empty for native panels without projection, q
+  integration or preshot fitting. Both paths can point to the same TOML.
+* Check the inclusive [min, max] train offsets against the DiPOLE trigger
+  using each camera's matchStatus and trainIdOffset. Check sample_source
+  and the live data aggregator routes varex1_da and varex2_da for the setup.
+
+For file replay, set proposal and replay_run in a Metro startup YAML file
+to match the single recorded run. Replay uses recorded channels and never
+publishes to DAMNIT.
+
+    extra-metropc-run scripts/metro_context_hed.py --from-yaml replay.yaml \
+        --proposal PROPOSAL RUN --raw-only
+"""
+
+# Metro injects ctx, parameters and the declared parameter names.
+# ruff: noqa: F821
+
+import sys
+from pathlib import Path
+
+source_dir = str(Path(ctx.path).expanduser().resolve().parent.parent / "src")
+sys.path.insert(0, source_dir)
+try:
+    from hed_6659.metro.damnit import DamnitPublisher
+    from hed_6659.metro.visar import streak_views, trigger_views
+    from hed_6659.metro.xrd import PANEL1_DA, PANEL2_DA, VAREX
+    from hed_6659.visar import OffsetWindow
+finally:
+    sys.path.remove(source_dir)
+
+parameters(
+    visar_calibration_file="",
+    varex_calibration_file="",
+    kepler1_offsets=[1, 1],
+    visar_1w_offsets=[0, 2],
+    visar_2w_offsets=[0, 1],
+    sample_source="HED_PLAYGROUND/MDL/SamplePositionList_2.actualSampleName",
+    varex1_da=PANEL1_DA,
+    varex2_da=PANEL2_DA,
+)
+
+replay = "replay" in ctx.features
+if replay:
+    parameters(proposal=0, replay_run=0)
+    if replay_run <= 0:
+        raise ValueError("Set replay_run to the recorded run number for VAREX replay")
+
+visar = streak_views(
+    proposal=None,
+    calibration_file=visar_calibration_file or None,
+    channel="daqOutput" if replay else "output",
+    replay_run=replay_run if replay else None,
+    camera_windows={
+        "KEPLER1": [OffsetWindow(*kepler1_offsets)],
+        "VISAR_1w": [OffsetWindow(*visar_1w_offsets)],
+        "VISAR_2w": [OffsetWindow(*visar_2w_offsets)],
+    },
+    sample_source=sample_source,
+)
+VAREX(
+    varex_calibration_file or None,
+    replay_run=replay_run if replay else None,
+    proposal=proposal if replay else 0,
+    sample_source=sample_source,
+    panel1_da=varex1_da,
+    panel2_da=varex2_da,
+)
+trigger_views()
+if not replay:
+    DamnitPublisher(visar.cameras)

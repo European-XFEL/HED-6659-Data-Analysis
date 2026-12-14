@@ -1,4 +1,4 @@
-"""Metro views for the calibrated two-panel VAREX setup on proposal 6659."""
+"""Metro views for the two-panel VAREX setup at HED."""
 
 # Metro resolves the annotations as detector, control and view paths.
 # ruff: noqa: F821
@@ -26,6 +26,8 @@ from .visar import (
 
 MASTER_PPU = "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU.sequenceStart"
 SAMPLE = "COMP_HED_IA2_DLC/MDL/DlcSampleMover.sampleName"
+PANEL1_DA = "HED_DAQ_DATA/DA/10:output"
+PANEL2_DA = "HED_DAQ_DATA/DA/3:output"
 _Q = "q [Å⁻¹]"
 _AZIMUTH = "Azimuth [°]"
 _PIXELS = ("Row [px]", "Column [px]")
@@ -34,6 +36,7 @@ log = logging.getLogger(__name__)
 
 def _attrs(result):
     return {
+        "proposal": result.proposal,
         "train_id": result.train_id,
         "run_number": result.run_number,
         "kind": result.kind,
@@ -161,13 +164,22 @@ class _ExposureViews(ViewGroup):
 class VAREX(ViewGroup):
     """Publish run-local VAREX exposures in Metro's ordered reduce stage.
 
-    Live frames arrive from the two DA routes used on proposal 6659. The
+    Live frames arrive from the two configured DA routes. The
     reducer snapshots each exposure and publishes completed integrations on
     subsequent trains. With replay_run set, results are delivered on the
     recorded exposure's own event.
     """
 
-    def __init__(self, calibration_file, *, replay_run=None, proposal=6659):
+    def __init__(
+        self,
+        calibration_file,
+        *,
+        replay_run=None,
+        proposal=6659,
+        sample_source=SAMPLE,
+        panel1_da=PANEL1_DA,
+        panel2_da=PANEL2_DA,
+    ):
         self.replay_run = replay_run
         self.proposal = proposal
         self.last_replay_sequence = None
@@ -177,9 +189,9 @@ class VAREX(ViewGroup):
         panel1 = VAREX_SOURCES["VAREX1"] + "[data.image.pixels]"
         panel2 = VAREX_SOURCES["VAREX2"] + "[data.image.pixels]"
         if replay_run is None:
-            panel1 += "@HED_DAQ_DATA/DA/10:output"
-            panel2 += "@HED_DAQ_DATA/DA/3:output"
-        super().__init__(panel1=panel1, panel2=panel2)
+            panel1 += f"@{panel1_da}"
+            panel2 += f"@{panel2_da}"
+        super().__init__(panel1=panel1, panel2=panel2, sample_source=sample_source)
         _ExposureViews("preshot")
         _ExposureViews("shot")
 
@@ -205,7 +217,7 @@ class VAREX(ViewGroup):
         ppu_count: FEL_TRAINS = None,
         shutter: SHUTTER = None,
         shutter_bits: SHUTTER_BITS = None,
-        sample: SAMPLE = None,
+        sample: "{sample_source}" = None,
     ):
         if self.replay_run is not None:
             # A full-size integration can queue later recorded trains for several

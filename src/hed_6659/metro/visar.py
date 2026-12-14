@@ -656,6 +656,28 @@ class VISARShotViews(ViewGroup):
             return html
 
 
+def trigger_views():
+    """Expose the physical triggers and DiPOLE readbacks in Metro."""
+
+    @View.Scalar(name="triggerFEL")
+    def ppu_trigger(sequence_start: FEL_TRIGGER, tid: "internal#train_id"):
+        if sequence_start == tid:
+            return int(tid)
+
+    @View.Scalar(name="triggerDipole")
+    def dpu_trigger(sequence_start: DIPOLE_TRIGGER, tid: "internal#train_id"):
+        if sequence_start == tid:
+            return int(tid)
+
+    @View.Scalar(name="dipoleEnergy")
+    def dipole_energy(energy: DIPOLE_ENERGY):
+        return float(energy)
+
+    @View.Scalar(name="dipoleDelay")
+    def dipole_delay(delay: DIPOLE_DELAY):
+        return float(delay)
+
+
 def proposal_windows(proposal, run_id):
     """Inclusive camera tag offsets relative to the physical DiPOLE trigger."""
     if proposal == 11658:
@@ -704,8 +726,9 @@ def streak_views(
 
     `camera_windows` replaces the proposal defaults with a mapping from camera
     name to a sequence of inclusive ``OffsetWindow`` objects. For a new
-    proposal, supply both `camera_windows` and `sample_source` along with the
-    correct calibration TOML. `sample_source` is a Karabo property path.
+    proposal, pass None for `proposal` and supply both `camera_windows` and
+    the Karabo property path `sample_source`. With `calibration_file=None`,
+    frames use pixel coordinates.
     Set `replay` for a single recorded run without a DAQ run number.
     Pass instantiated DiPOLE `profiles` to associate their traces with shots.
     """
@@ -724,10 +747,14 @@ def streak_views(
         }.get(proposal)
         if sample_source is None:
             raise ValueError(f"Set sample_source for HED proposal {proposal}")
-    config = _load_calibration(calibration_file)
+    config = (
+        _load_calibration(calibration_file) if calibration_file is not None else None
+    )
     cameras = {
         camera: (VISARCamera if camera != "SOP" else StreakCamera)(
-            camera, {**config["global"], **config[camera]}, channel=channel
+            camera,
+            {} if config is None else {**config["global"], **config[camera]},
+            channel=channel,
         )
         for camera in windows(0)
     }

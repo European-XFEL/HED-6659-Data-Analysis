@@ -81,13 +81,7 @@ sys.path.insert(0, source_dir)
 try:
     from hed_6659.metro.damnit import DamnitPublisher
     from hed_6659.metro.profiles import ProfileScope
-    from hed_6659.metro.visar import (
-        DIPOLE_DELAY,
-        DIPOLE_ENERGY,
-        DIPOLE_TRIGGER,
-        FEL_TRIGGER,
-        streak_views,
-    )
+    from hed_6659.metro.visar import streak_views, trigger_views
 finally:
     sys.path.remove(source_dir)
 
@@ -140,24 +134,4 @@ if instrument_setup == 6659:
 if not replay:
     DamnitPublisher(visar.cameras)
 
-
-@View.Scalar(name="triggerFEL")
-def ppu_trigger(sequence_start: FEL_TRIGGER, tid: "internal#train_id"):
-    if sequence_start == tid:
-        return int(tid)
-
-
-@View.Scalar(name="triggerDipole")
-def dpu_trigger(sequence_start: DIPOLE_TRIGGER, tid: "internal#train_id"):
-    if sequence_start == tid:
-        return int(tid)
-
-
-@View.Scalar(name="dipoleEnergy")
-def dipole_energy(energy: DIPOLE_ENERGY):
-    return float(energy)
-
-
-@View.Scalar(name="dipoleDelay")
-def dipole_delay(delay: DIPOLE_DELAY):
-    return float(delay)
+trigger_views()

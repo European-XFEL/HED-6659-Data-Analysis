@@ -14,19 +14,90 @@ from pyFAI.integrator.azimuthal import AzimuthalIntegrator
 from hed_6659.metro.damnit import _Writer
 from hed_6659.metro.daq import DAQ_STATE, PROPOSAL_NUMBER
 from hed_6659.metro.visar import (
+    DIPOLE_ENERGY,
     DIPOLE_TRIGGER,
     FEL_TRAINS,
     FEL_TRIGGER,
     RUN_NUMBER,
     SHUTTER,
 )
+from hed_6659.visar.devices import VISAR_DEVICES
 from hed_6659.xrd.varex import XRDGeometry
 from tests.conftest import CONTEXT
 
+HED_CONTEXT = CONTEXT.with_name("metro_context_hed.py")
+CAMERAS = ("KEPLER1", "VISAR_1w", "VISAR_2w")
 MASTER_PPU = "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU.sequenceStart"
 PREFIX = "view#VAREX/"
-SOURCE = "from hed_6659.metro.xrd import VAREX\n"
 PANEL = "karabo#HED_EXP_VAREX/CAM/{}:daqOutput[data.image.pixels]"
+
+
+def test_hed_context_uses_live_instruments_without_a_proposal():
+    ctx = Context(HED_CONTEXT.read_text(), path=str(HED_CONTEXT), event_alias="train")
+    assert "instrument_setup" not in ctx.parameters
+    assert {v.split("/")[0] for v in ctx.views if v.endswith("/rawData")} == set(
+        CAMERAS
+    )
+    for camera in CAMERAS:
+        source, key = VISAR_DEVICES[camera]["detector"]
+        live = source.replace(":daqOutput", ":output")
+        assert (
+            str(ctx.views[f"{camera}/frame"].args["image"]) == f"karabo#{live}[{key}]"
+        )
+        assert f"{camera}/breakout" in ctx.views
+    for number, da in ((1, 10), (2, 3)):
+        path = ctx.views["VAREX/event"].args[f"panel{number}"]
+        assert str(path) == PANEL.format(number) + f"@HED_DAQ_DATA/DA/{da}:output"
+    assert {
+        "DAQ/acquisition",
+        "DAMNIT/status",
+        "triggerFEL",
+        "triggerDipole",
+        "dipoleEnergy",
+        "dipoleDelay",
+        "VAREX/shockFraction",
+    } <= ctx.views.keys()
+    assert not ctx.parameters["DAMNIT/enabled"]
+
+
+def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
+    sample = "HED_TEST/MDL/POSITION.sample"
+    shots = [f"view#{camera}/shot" for camera in CAMERAS]
+    send = stages(
+        HED_CONTEXT.read_text(),
+        features=("replay",),
+        parameters={"proposal": 9876, "replay_run": 7, "sample_source": sample},
+        subscriptions=(
+            *shots,
+            PREFIX + "shot/varex1",
+            PREFIX + "shot/varex2",
+            PREFIX + "shot/intensity",
+            "view#info/VISAR",
+        ),
+    )
+    dark = np.full((8, 8), 20, dtype=np.uint16)
+    send(0, 100, 0, event(100, panel1=dark, panel2=dark + 2))
+    trigger = event(101, panel1=dark + 5, panel2=dark + 1, shot=True)
+    out = send(1, 101, 1, {**trigger, f"karabo#{sample}": "foil"})
+    assert PREFIX + "shot/intensity" not in out
+    for number, signal in ((1, 5), (2, -1)):
+        panel = out[PREFIX + f"shot/varex{number}"]
+        np.testing.assert_array_equal(panel, signal)
+        assert panel.attrs["sample"] == "foil"
+        assert panel.attrs["proposal"] == 9876
+        assert panel.attrs["run_number"] == 7
+
+    def frame(camera):
+        source, key = VISAR_DEVICES[camera]["detector"]
+        return {f"karabo#{source}[{key}]": dark}
+
+    send(0, 102, 2, {**frame("KEPLER1"), **frame("VISAR_2w")})
+    out = send(1, 103, 3, frame("VISAR_1w"))
+    for name in shots:
+        assert out[name].dims == ("Row [px]", "Column [px]")
+        assert out[name].attrs["trigger_train_id"] == 101
+        assert out[name].attrs["sample"] == "foil"
+    assert "VAREX2 available (1 darks)" in out["view#info/VISAR"]
 
 
 def test_replay_parameters_select_instrument_setup_independently_of_proposal():
@@ -132,12 +203,18 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
     views = [f"{kind}/{name}" for kind in ("preshot", "shot") for name in measures]
     views += ["shockFraction", "scaledPreshot", "shotVsScaledPreshot", "difference"]
     calibration = tmp_path / "synthetic.toml"
-    calibration.write_text("[global]\n")
+    calibration.write_text("[global]\n[KEPLER1]\n[VISAR_1w]\n[VISAR_2w]\n")
     send = stages(
-        SOURCE
-        + "from hed_6659.metro.visar import streak_views\n"
-        + f"streak_views(6659, {str(calibration)!r}, camera_windows={{}}, replay_run=7)\n"
-        + "VAREX('small.toml', replay_run=7)",
+        HED_CONTEXT.read_text(),
+        features=("replay",),
+        parameters={
+            "proposal": 9876,
+            "replay_run": 7,
+            "visar_calibration_file": str(calibration),
+            "varex_calibration_file": "small.toml",
+            # Finalize the VISAR summary on the same train as the exposure.
+            **{f"{camera.lower()}_offsets": [0, 0] for camera in CAMERAS},
+        },
         subscriptions=[*(PREFIX + name for name in views), "view#info/VISAR"],
     )
 
@@ -263,26 +340,17 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         return f"r{self.run}: submitted"
 
     monkeypatch.setattr(_Writer, "publish", collect_xrd)
-    source = (
-        SOURCE + "VAREX('small.toml')\n"
-        "from hed_6659.metro.damnit import DamnitPublisher\n"
-        "@View.Compute_Reduce(name='VISAR/association', hidden=True)\n"
-        "def association(): pass\n"
-        "DamnitPublisher({})\n"
-        "@View.Scalar_Reduce(name='otherTrain')\n"
-        "def other_train(tid: 'internal#train_id'):\n"
-        "    return tid\n"
-    )
     views = ("runNumber", "trainId", "varex1", "varex2", "intensity")
     subscriptions = [
         PREFIX + f"{role}/{name}" for role in ("preshot", "shot") for name in views
     ]
     send = stages(
-        source,
+        HED_CONTEXT.read_text(),
+        parameters={"varex_calibration_file": "small.toml"},
         subscriptions=[
             *subscriptions,
             PREFIX + "shockFraction",
-            "view#otherTrain",
+            "view#dipoleEnergy",
             "view#DAMNIT/status",
         ],
     )
@@ -291,6 +359,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         controls = {
             f"karabo#{DAQ_STATE}": "ACQUIRING",
             f"karabo#{PROPOSAL_NUMBER}": proposal,
+            f"karabo#{DIPOLE_ENERGY}": tid,
         }
         out = send(
             tid % 2,
@@ -298,7 +367,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
             tid - 50,
             {**controls, **event(tid, live=True, run=run, **inputs)},
         )
-        assert out.pop("view#otherTrain") == tid
+        assert out.pop("view#dipoleEnergy") == tid
         out.pop("view#DAMNIT/status", None)
         return out
 
@@ -347,6 +416,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         frame = next_run[PREFIX + "shot/" + field]
         np.testing.assert_array_equal(frame, np.full(dark.shape, 4))
         assert frame.attrs["train_id"] == 54
+        assert frame.attrs["proposal"] == 9877
         assert tuple(frame.attrs["dark_train_ids"]) == (53,)
     assert PREFIX + "shot/varex1" not in partial
     assert PREFIX + "shot/intensity" not in partial
