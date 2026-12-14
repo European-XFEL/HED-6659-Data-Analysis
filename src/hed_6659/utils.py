@@ -1,39 +1,32 @@
 from enum import Enum
 from functools import cache
-from PIL import Image
 
 import numpy as np
 from extra_data import DataCollection, by_id
 from extra_data.exceptions import PropertyNameError, SourceNameError
+from PIL import Image
 
 
 @cache
-def ppu_trigger(run: DataCollection, offset: int=0) -> DataCollection:
-    """Select train IDs based on PPU information from a DataCollection."""
+def ppu_trigger(run: DataCollection, offset: int = 0) -> list[int]:
+    """Return run trains covered by a recorded PPU trigger sequence."""
     ppu = run["HED_XTD6_PPU/MDL/PPU_TRIGGER"]
-    seq_start = ppu["trainTrigger.sequenceStart"].ndarray()
-    # The trains picked are the unique values of trainTrigger.sequenceStart
-    # minus the first (previous trigger before this run).
-    start_train_ids = np.unique(seq_start)[1:] + offset
-
-    # Number of trains picked per sequence
+    starts = np.unique(ppu["trainTrigger.sequenceStart"].ndarray())
     n_trains = int(ppu["trainTrigger.numberOfTrains"].as_single_value())
+    picked = set()
+    for start in starts:
+        first = int(start) + offset
+        picked.update(range(first, first + n_trains))
+    return sorted(picked.intersection(map(int, run.train_ids)))
 
-    trains = []
-    for train_id in start_train_ids:
-        trains.extend(list(range(train_id, train_id + n_trains)))
-    # return run.select_trains(by_id[trains])
-    return trains
 
-
-@cache
-def dipole_trigger(run: DataCollection, offset: int=0) -> DataCollection:
-    """Select train IDs based on Dipole trigger information from a DataCollection."""
+def dipole_trigger(run: DataCollection) -> np.ndarray:
+    """Return the physical DiPOLE trigger train IDs in the run."""
     if "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE" not in run.control_sources:
         return np.array([])
 
     seq_start = run["HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE", "sequenceStart"].ndarray()
-    start_train_ids = np.unique(seq_start) + offset
+    start_train_ids = np.unique(seq_start)
 
     tids = [tid for tid in start_train_ids if tid in run.train_ids]
     return np.array(tids)
@@ -75,22 +68,28 @@ def dipole_ppu_open(run: DataCollection):
 
 @cache
 def sample_name(run, train_id=None):
-    print(train_id, type(train_id))
-    if "COMP_HED_IA2_DLC/MDL/DlcSampleMover" not in run.control_sources:
+    """Return the recorded name for a train, or sorted unique names for a run.
+
+    Proposal 6659 uses the sample mover. Other proposals use the position list.
+    Pass the physical trigger train ID when labelling a laser shot.
+    """
+    if run.is_single_run and run.run_metadata().get("proposalNumber") == 6659:
+        source, key = "COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"
+    else:
+        source, key = "HED_PLAYGROUND/MDL/SamplePositionList_2", "actualSampleName"
+
+    try:
+        samples = run[source, key]
+    except (SourceNameError, PropertyNameError):
         return "-"
 
-    if train_id is not None:
-        try:
-            return (
-                run["COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"][by_id[[train_id]]]
-                .ndarray()[0]
-            )
-        except IndexError:
-            print('train id not found', train_id)
+    if train_id is None:
+        return sorted(set(samples.ndarray()))
+    if train_id not in samples.train_ids:
+        return "-"
 
-    samples = run["COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"].ndarray()
-    samples = set(samples)
-    return sorted(samples)
+    recorded = samples[by_id[[train_id]]].ndarray()
+    return recorded[0] if recorded.size else "-"
 
 
 def save_tiff(array, output):
