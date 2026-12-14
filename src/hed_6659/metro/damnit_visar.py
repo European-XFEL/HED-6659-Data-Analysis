@@ -7,6 +7,7 @@ from damnit.context import Cell
 from ..damnit.visar import (
     _crop_kepler_frames,
     _frame_image,
+    _multi_shot_cell,
     _quantity_cell,
     _shot_cell,
     _shot_image,
@@ -148,9 +149,11 @@ class _CameraCells:
             if single:
                 shot_cell = _shot_cell(image, quantities.fel.item())
             else:
+                if index == 0:
+                    first_fel = quantities.fel.item()
                 images[f"shot_{tid}"] = image
         if not single:
-            shot_cell = Cell(xr.Dataset(images), summary_value=f"{len(images)} shots")
+            shot_cell = _multi_shot_cell(images, first_fel)
         cells = {"shot": shot_cell}
         first_shocks = times[:, 0] if max_shocks else np.empty(0)
         confirmed = first_shocks[np.isfinite(first_shocks)]

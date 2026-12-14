@@ -11,7 +11,7 @@ from PIL import Image
 
 damnit = pytest.importorskip("damnit")
 pytest.importorskip("metropc.frontend")
-pytest.importorskip("xmarks")
+xmarks = pytest.importorskip("xmarks")
 if not hasattr(damnit, "submit"):
     pytest.skip("DAMNIT submit is required", allow_module_level=True)
 
@@ -57,7 +57,8 @@ def test_publisher_waits_for_a_usable_profile(tmp_path):
     np.testing.assert_array_equal(profile.get_summary(), [wave.sample, wave])
 
 
-def test_publisher_marks_fel_in_shot_thumbnail(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_fel", [True, False])
+def test_publisher_shows_first_shot_thumbnail(tmp_path, monkeypatch, with_fel):
     proposal, run = 9876, 7
     with DamnitDB.from_dir(tmp_path, create=True) as db:
         db.metameta["proposal"] = proposal
@@ -72,12 +73,12 @@ def test_publisher_marks_fel_in_shot_thumbnail(tmp_path, monkeypatch):
 
     def publish(train_id):
         image = xr.DataArray(
-            pixels,
+            pixels if train_id == 100 else pixels[::-1],
             attrs={
                 "recorded_train_id": train_id,
                 "trigger_train_id": train_id,
                 "train_id_offset": 0,
-                "fel_ns": time_axis[2],
+                "fel_ns": time_axis[2] if with_fel else None,
             },
         )
         evidence = FrameEvidence(payload=(image, time_axis, np.arange(8.0)))
@@ -94,14 +95,28 @@ def test_publisher_marks_fel_in_shot_thumbnail(tmp_path, monkeypatch):
     with Image.open(BytesIO(png)) as thumbnail:
         rgb = np.asarray(thumbnail.convert("RGB"))
     rows, columns = np.nonzero(np.all(rgb == (231, 106, 255), axis=-1))
-    assert np.unique(rows).size == rgb.shape[0]
-    assert columns.mean() == pytest.approx(rgb.shape[1] * 2.5 / 8, abs=1)
+    if with_fel:
+        assert np.unique(rows).size == rgb.shape[0]
+        assert columns.mean() == pytest.approx(rgb.shape[1] * 2.5 / 8, abs=1)
+    else:
+        assert not rows.size
     with xr.open_dataarray(fragment, group=name, engine="h5netcdf") as stored:
         np.testing.assert_array_equal(stored.values, pixels)
         np.testing.assert_array_equal(stored.Time, time_axis)
 
-    with h5py.File(publish(120)) as stored:
-        assert stored[f".reduced/{name}"].asstr()[()] == "2 shots"
+    fragment = publish(120)
+    with h5py.File(fragment) as stored:
+        assert stored[f".reduced/{name}"][()].tobytes() == png
+        assert f".preview/{name}" not in stored
+    with xr.open_dataset(fragment, group=name, engine="h5netcdf") as stored:
+        np.testing.assert_array_equal(stored.shot_100, pixels)
+        np.testing.assert_array_equal(stored.shot_120, pixels[::-1])
+        if with_fel:
+            for tid in (100, 120):
+                marks = xmarks.get_annotations(
+                    stored[f"shot_{tid}"], validate_coords=True
+                )
+                assert marks["annotations"][0]["coord"] == f"Time_{tid}"
 
 
 def test_publisher_submits_context_cells_and_allows_later_processing(

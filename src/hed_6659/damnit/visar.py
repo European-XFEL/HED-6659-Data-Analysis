@@ -195,6 +195,14 @@ def _shot_cell(image, fel):
     return cell
 
 
+def _multi_shot_cell(images, first_fel, *, attrs=None):
+    """Show the first shot without masking the Dataset's shot selector."""
+    cell = Cell(xr.Dataset(images, attrs=attrs))
+    first = next(iter(images.values()))
+    cell.summary_value = _shot_cell(first, first_fel).get_summary()
+    return cell
+
+
 def _quantity_cell(values):
     """Use the first finite shot for the table, or a reference if needed."""
     is_shot = values.type.values == "shot"
@@ -293,21 +301,15 @@ class VISAR:
             measured_shot = quantities.isel(trainId=0)
             image = _shot_image(shots.isel(trainId=0), measured_shot)
             return _shot_cell(image, measured_shot.fel.item())
-        # An explicit DAMNIT preview would mask the Dataset's shot selector in tinmad.
-        return Cell(
-            xr.Dataset(
-                {
-                    f"shot_{train_id}": _shot_image(
-                        shots.sel(trainId=train_id),
-                        quantities.sel(trainId=train_id),
-                        separate_axes=True,
-                    )
-                    for train_id in shot_ids
-                },
-                attrs=shots.attrs,
-            ),
-            summary_value=f"{count} shots",
-        )
+        images = {
+            f"shot_{train_id}": _shot_image(
+                shots.sel(trainId=train_id),
+                quantities.sel(trainId=train_id),
+                separate_axes=True,
+            )
+            for train_id in shot_ids
+        }
+        return _multi_shot_cell(images, quantities.fel[0].item(), attrs=shots.attrs)
 
     @Variable(title="Reference")
     def reference(self, run, frames: "self#frames"):

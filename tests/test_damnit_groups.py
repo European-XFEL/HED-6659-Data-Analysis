@@ -242,6 +242,11 @@ second = VISAR(
         assert _marks(stored.shot_123) == other_marks
     with h5py.File(fragment) as stored:
         assert ".preview/first.shot" not in stored
+        png = stored[".reduced/first.shot"][()].tobytes()
+        with Image.open(BytesIO(png)) as thumbnail:
+            rgb = np.asarray(thumbnail.convert("RGB"))
+        _, columns = np.nonzero(np.all(rgb == (231, 106, 255), axis=-1))
+        assert columns.mean() == pytest.approx(rgb.shape[1] * 2 / 3, abs=1)
         assert stored[".reduced/first.shocks"][()] == 3.5
         assert "first.breakout_time" not in stored
     with xr.open_dataarray(

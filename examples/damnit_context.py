@@ -28,7 +28,8 @@ ID and sample, panel status, dark train IDs and calibration metadata.
 The Shot cell stores each selected frame as a calibrated 2D DataArray with
 its own FEL, shock breakout and laser annotations where available. When a
 run has multiple shots, the cell holds one named array per recorded camera
-train ID. Shock times saves all confirmed shock times and shows the first
+train ID. The table thumbnail shows the first recorded shot.
+Shock times saves all confirmed shock times and shows the first
 available breakout in the table. Use the trigger_train_id coordinate (or
 the per-array attribute for multiple shots) to join triggered frames to
 DiPOLE data. The field is absent when the shutter alone selected the frames.
