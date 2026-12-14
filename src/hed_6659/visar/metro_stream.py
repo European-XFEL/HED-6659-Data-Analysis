@@ -34,6 +34,7 @@ class ShotResult:
     matches: Mapping[str, TrainIdMatch]
     frames: Mapping[str, FrameEvidence]
     shock_times_ns: NDArray[np.float64]
+    trigger_payload: object
 
     @property
     def breakout_ns(self) -> float | None:
@@ -181,5 +182,10 @@ class ShotStream:
             times = np.asarray(frame.candidates_ns, dtype=float)
             crossings.extend(times[np.isfinite(times)])
         return ShotResult(
-            trigger, self._run_id, matches, frames, group_shocks(crossings)
+            trigger,
+            self._run_id,
+            matches,
+            frames,
+            group_shocks(crossings),
+            self._triggers[trigger],
         )

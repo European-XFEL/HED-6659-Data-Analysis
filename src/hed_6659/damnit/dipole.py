@@ -129,6 +129,18 @@ def _profile_dataset(
     )
 
 
+def _profile_cell_from_matches(profiles, wavelength_nm, channel):
+    dataset = _profile_dataset(profiles, wavelength_nm, channel)
+    matched = sum(profile.match.status == "matched" for profile in profiles)
+    preview = next(
+        (profile.waveform for profile in profiles if profile.waveform is not None),
+        None,
+    )
+    return Cell(
+        dataset, summary_value=f"{matched}/{len(profiles)} matched", preview=preview
+    )
+
+
 def _profile_cell(
     dipole, wavelength_nm, channel, train_id_offset, crop_profiles, window_ns
 ):
@@ -146,15 +158,7 @@ def _profile_cell(
         else profile
         for profile in profiles
     ]
-    dataset = _profile_dataset(profiles, wavelength_nm, channel)
-    matched = sum(profile.match.status == "matched" for profile in profiles)
-    preview = next(
-        (profile.waveform for profile in profiles if profile.waveform is not None),
-        None,
-    )
-    return Cell(
-        dataset, summary_value=f"{matched}/{len(profiles)} matched", preview=preview
-    )
+    return _profile_cell_from_matches(profiles, wavelength_nm, channel)
 
 
 @Group(tags=["Laser", "DiPOLE"])

@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from extra_data import DataCollection
 
-from hed_6659.utils import sample_name
+from hed_6659.utils import ppu_trigger, sample_name
 
 SAMPLE_POSITION_LIST = "HED_PLAYGROUND/MDL/SamplePositionList_2"
 SAMPLE_MOVER = "COMP_HED_IA2_DLC/MDL/DlcSampleMover"
@@ -127,3 +127,27 @@ def test_6659_uses_mover_without_a_position_list(sample_run):
         assert sample_name(run, 100) == "mover"
         assert sample_name(run, 101) == "-"
         assert sample_name(run) == ["mover"]
+
+
+@pytest.mark.parametrize(
+    ("starts", "length", "offset", "expected"),
+    [
+        ([102] * 4, 1, 0, [102]),  # The only recorded start is in this run.
+        ([95, 98, 102, 102], 3, 0, [100, 102, 103]),  # Both run boundaries.
+        ([100, 101, 101, 102], 2, -1, [100, 101, 102]),  # Overlapping sequences.
+    ],
+)
+def test_ppu_trigger_selects_in_run_sequence_trains(
+    sample_run, starts, length, offset, expected
+):
+    ppu = "HED_XTD6_PPU/MDL/PPU_TRIGGER"
+    with sample_run(
+        {
+            ppu: {
+                "trainTrigger/sequenceStart": np.array(starts, dtype=np.uint64),
+                "trainTrigger/numberOfTrains": [length] * 4,
+            }
+        },
+        counts={ppu: [1, 1, 1, 1]},
+    ) as run:
+        assert ppu_trigger(run, offset=offset) == expected
