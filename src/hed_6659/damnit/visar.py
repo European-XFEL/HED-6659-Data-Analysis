@@ -16,6 +16,7 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 from hed_6659.visar import VISAR as build_visar
 from hed_6659.visar import VISAR_DEVICES, OffsetWindow
 from hed_6659.visar.devices import KEPLER_CAMERAS
+from hed_6659.visar.image import _nonzero_slices
 
 log = logging.getLogger(__name__)
 
@@ -26,20 +27,14 @@ def _crop_kepler_frames(frames):
     """Keep the shared nonzero extent in corrected row and column coordinates."""
     images = frames.image
     row, column = images.dims[-2:]
-    occupied = images.any("trainId")
-    indexers = {}
-    roi = {}
-    for axis, dim, other in (("row", row, column), ("column", column, row)):
-        occupied_indices = np.flatnonzero(occupied.any(other).values)
-        start, stop = 0, images.sizes[dim]
-        if occupied_indices.size:
-            start = int(occupied_indices[0])
-            stop = int(occupied_indices[-1]) + 1
-        indexers[dim] = slice(start, stop)
-        roi[f"roi_{axis}_start"] = start
-        roi[f"roi_{axis}_stop"] = stop
-
-    cropped = frames.isel(indexers).assign_attrs(roi)
+    rows, columns = _nonzero_slices(images.any("trainId").values)
+    roi = {
+        "roi_row_start": rows.start,
+        "roi_row_stop": rows.stop,
+        "roi_column_start": columns.start,
+        "roi_column_stop": columns.stop,
+    }
+    cropped = frames.isel({row: rows, column: columns}).assign_attrs(roi)
     cropped["image"] = cropped.image.assign_attrs(roi)
     return cropped
 

@@ -21,6 +21,18 @@ from scipy.interpolate import griddata
 __all__ = ["build_dewarp_maps", "correct_binned_image", "correct_kepler_image"]
 
 
+def _nonzero_slices(image: np.ndarray) -> tuple[slice, slice]:
+    """Bound nonzero pixels in a 2D image, keeping the full grid if blank."""
+
+    def extent(occupied):
+        indices = np.flatnonzero(occupied)
+        if not indices.size:
+            return slice(0, occupied.size)
+        return slice(int(indices[0]), int(indices[-1]) + 1)
+
+    return extent(image.any(axis=1)), extent(image.any(axis=0))
+
+
 def _as_frames(image: np.ndarray) -> np.ndarray:
     image = np.asarray(image)
     if image.ndim not in (2, 3) or 0 in image.shape[-2:]:

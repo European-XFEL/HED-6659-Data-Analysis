@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import xarray as xr
 
 pytest.importorskip("metropc.frontend")
 
@@ -188,6 +189,47 @@ def test_staged_shot_info_updates_only_for_the_matching_varex_shot(stages, tmp_p
     trigger(300, 5)
     assert "train 300" in send(1, 301, 6)[info]
     assert send(0, 302, 7) == {}
+
+
+def test_kepler_displays_trim_padding_before_downsampling(tmp_path):
+    calibration = tmp_path / "synthetic.toml"
+    calibration.write_text("[global]\n[KEPLER1]\n[KEPLER2]\n[VISAR_1w]\n[SOP]\n")
+    views = Context(
+        CONTEXT.read_text(),
+        path=str(CONTEXT),
+        event_alias="train",
+        parameters={"instrument_setup": 6659, "calibration_file": str(calibration)},
+    ).views
+    pixels = np.zeros((14, 17), dtype=np.uint16)
+    pixels[1:10, 3:14] = 100
+    pixels[5, :] = 0  # An interior zero row belongs to the image.
+    frame = xr.DataArray(
+        pixels,
+        attrs={"corrected": True, "sweep_ns": 20, "sweep_delay_ns": 0, "fel_ns": 1.0},
+    )
+    time = np.arange(17) * 0.25
+    space = np.arange(14) * 2 - 13
+    shot = views["KEPLER1/shot"](((frame, time, space), (2.0,)))
+    expected = pixels[1:10:4, 3:14:4]
+    np.testing.assert_array_equal(shot, expected)
+    np.testing.assert_array_equal(shot["Time [ns]"], time[3:14:4])
+    np.testing.assert_array_equal(shot["Distance [um]"], space[1:10:4])
+    assert set(shot.attrs["vlines"]) == {1.0, 2.0}
+    assert shot.dtype == pixels.dtype
+
+    for view, key in (("reference", "references"), ("shutterFrame", "shutter_frames")):
+        image = views[f"KEPLER2/{view}"]({key: {"KEPLER2": frame}})
+        np.testing.assert_array_equal(image, expected)
+        np.testing.assert_array_equal(image["Row [px]"], [1, 5, 9])
+        np.testing.assert_array_equal(image["Column [px]"], [3, 7, 11])
+
+    for camera, image in (
+        ("KEPLER1", xr.zeros_like(frame)),
+        ("KEPLER1", frame.assign_attrs(corrected=False)),
+        ("VISAR_1w", frame),
+    ):
+        shot = views[f"{camera}/shot"](((image, None, None), ()))
+        np.testing.assert_array_equal(shot, image.values[::4, ::4])
 
 
 def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):

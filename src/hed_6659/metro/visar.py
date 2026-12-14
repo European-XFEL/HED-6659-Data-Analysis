@@ -54,34 +54,6 @@ def _dewarp(map_path, shape):
     return build_dewarp_maps(np.loadtxt(map_path, delimiter=","), shape)
 
 
-def _display(image, downsample, *, time=None, space=None, breakout=None):
-    downsample = max(1, downsample)
-    attrs = image.attrs.copy()
-    vlines = {}
-    fel = attrs.get("fel_ns")
-    if time is not None and fel is not None and np.isfinite(fel):
-        vlines[fel] = f"FEL ({fel:.3f} ns)"
-    if time is not None and breakout is not None:
-        # Metro anchors every vertical-line label at the top of the image.
-        first_row = vlines.get(breakout, "") + "\n" if vlines else ""
-        vlines[breakout] = f"{first_row}VISAR breakout ({breakout:.3f} ns)"
-        attrs["breakout_ns"] = breakout
-    if vlines:
-        attrs["vlines"] = vlines
-    dims = (
-        "Distance [um]" if space is not None else "Row [px]",
-        "Time [ns]" if time is not None else "Column [px]",
-    )
-    rows = np.arange(image.shape[0]) if space is None else space
-    cols = np.arange(image.shape[1]) if time is None else time
-    return xr.DataArray(
-        image.values[::downsample, ::downsample],
-        dims=dims,
-        coords={dims[0]: rows[::downsample], dims[1]: cols[::downsample]},
-        attrs=attrs,
-    )
-
-
 class StreakCamera(ViewGroup):
     """Pool correction and display views for one proposal-specific camera."""
 
@@ -229,19 +201,51 @@ class StreakCamera(ViewGroup):
             space = space_axis_um(image.shape[0], self.calibration["dx"])
         return image, time, space
 
+    def _display(self, image, time, space, *, breakout=None):
+        downsample = max(1, self.downsample)
+        attrs = image.attrs.copy()
+        vlines = {}
+        fel = attrs.get("fel_ns")
+        if time is not None and fel is not None and np.isfinite(fel):
+            vlines[fel] = f"FEL ({fel:.3f} ns)"
+        if time is not None and breakout is not None:
+            # Metro anchors every vertical-line label at the top of the image.
+            first_row = vlines.get(breakout, "") + "\n" if vlines else ""
+            vlines[breakout] = f"{first_row}VISAR breakout ({breakout:.3f} ns)"
+            attrs["breakout_ns"] = breakout
+        if vlines:
+            attrs["vlines"] = vlines
+        dims = (
+            "Distance [um]" if space is not None else "Row [px]",
+            "Time [ns]" if time is not None else "Column [px]",
+        )
+        rows = np.arange(image.shape[0]) if space is None else space
+        cols = np.arange(image.shape[1]) if time is None else time
+        pixels = image.values
+        if self.camera in KEPLER_CAMERAS and attrs["corrected"]:
+            from ..visar.image import _nonzero_slices
+
+            # Crop only the display, keeping the full grid for shock detection.
+            y, x = _nonzero_slices(pixels)
+            pixels, rows, cols = pixels[y, x], rows[y], cols[x]
+        return xr.DataArray(
+            pixels[::downsample, ::downsample],
+            dims=dims,
+            coords={dims[0]: rows[::downsample], dims[1]: cols[::downsample]},
+            attrs=attrs,
+        )
+
     @View.Image_Reduce(name="{prefix}reference")
     def reference(self, result: "VISAR/association"):
         image = result["references"].get(self.camera)
         if image is not None:
-            image, time, space = self.calibrated(image, {})
-            return _display(image, self.downsample, time=time, space=space)
+            return self._display(*self.calibrated(image, {}))
 
     @View.Image_Reduce(name="{prefix}shutterFrame")
     def shutter_frame(self, result: "VISAR/association"):
         image = result["shutter_frames"].get(self.camera)
         if image is not None:
-            image, time, space = self.calibrated(image, {})
-            return _display(image, self.downsample, time=time, space=space)
+            return self._display(*self.calibrated(image, {}))
 
     @View.Compute_Reduce(name="{prefix}shotData", hidden=True)
     def shot_data(self, result: "VISAR/association"):
@@ -253,14 +257,9 @@ class StreakCamera(ViewGroup):
 
     @View.Image_Reduce(name="{prefix}shot")
     def shot(self, data: "{prefix}shotData"):
-        (image, time, space), shocks = data
-        return _display(
-            image,
-            self.downsample,
-            time=time,
-            space=space,
-            breakout=float(shocks[0]) if len(shocks) else None,
-        )
+        payload, shocks = data
+        breakout = float(shocks[0]) if len(shocks) else None
+        return self._display(*payload, breakout=breakout)
 
     @View.Scalar_Reduce(name="{prefix}trainId")
     def train_id(shot: "{prefix}shot"):
