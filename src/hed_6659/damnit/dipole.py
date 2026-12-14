@@ -20,6 +20,30 @@ def _scalar_cell(readout):
     return Cell(readout, summary_value=finite.mean() if finite.size else "missing")
 
 
+def _trace_cell(data, traces, *, share_time=False):
+    """Use DAMNIT's native sparkline for one trace and stack multiple traces."""
+    if not traces:
+        return None
+
+    cell = Cell(data, preview=traces[0])
+    if len(traces) == 1:
+        return cell
+
+    from matplotlib.figure import Figure
+
+    figure = Figure(figsize=(3, 1), dpi=100)
+    axes = figure.subplots(len(traces), sharex=share_time)
+    figure.subplots_adjust(left=0, right=1, bottom=0, top=1, hspace=0.1)
+    for ax, trace in zip(axes, traces):
+        time = trace[trace.dims[0]]
+        single_point = np.isfinite(trace.values).sum() == 1
+        ax.plot(time, trace, marker="o" if single_point else None)
+        ax.margins(x=0.02, y=0.12)
+        ax.set_axis_off()
+    cell.summary_value = Cell(figure).get_summary()
+    return cell
+
+
 def _profile_dataset(
     profiles: list[DipoleProfile], wavelength_nm: int, channel: int
 ) -> xr.Dataset:
@@ -131,14 +155,12 @@ def _profile_dataset(
 
 def _profile_cell_from_matches(profiles, wavelength_nm, channel):
     dataset = _profile_dataset(profiles, wavelength_nm, channel)
-    matched = sum(profile.match.status == "matched" for profile in profiles)
-    preview = next(
-        (profile.waveform for profile in profiles if profile.waveform is not None),
-        None,
-    )
-    return Cell(
-        dataset, summary_value=f"{matched}/{len(profiles)} matched", preview=preview
-    )
+    traces = [
+        profile.waveform
+        for profile in profiles
+        if profile.waveform is not None and np.isfinite(profile.waveform.values).any()
+    ]
+    return _trace_cell(dataset, traces)
 
 
 def _profile_cell(
@@ -185,8 +207,10 @@ class DiPOLE:
     `candidate_start` and `candidate_count` index the recorded train ID
     candidates. `recorded_train_id` and `train_id_offset` are indexed by
     `matched_trigger_id`. An empty units string means the units are
-    unspecified. The first matched waveform is available as a preview
-    and all matches are stored.
+    unspecified. Power and profile cells show a sparkline for one trace or
+    a stack of traces in trigger order. Cells without usable traces stay
+    empty. Otherwise the first trace is the detail preview and all matches
+    are stored.
     """
 
     dipole_windows: Mapping[str, Sequence[OffsetWindow]] | None = None
@@ -237,16 +261,11 @@ class DiPOLE:
     @Variable(title="Power", data="raw")
     def power(self, run, dipole: "self#_dipole"):  # noqa: F821
         """Calibrated power per trigger, with time relative to pulse onset."""
-        total = dipole.dataset.sizes["trainId"]
-        if total:
-            trace = dipole.trace()
-            calibrated = np.flatnonzero(np.isfinite(trace.values).any(axis=1))
-            preview = trace.isel(trainId=calibrated[0]) if calibrated.size else None
-            return Cell(
-                trace,
-                summary_value=f"{calibrated.size}/{total} calibrated",
-                preview=preview,
-            )
+        if dipole.dataset.sizes["trainId"]:
+            power = dipole.trace()
+            calibrated = np.flatnonzero(np.isfinite(power.values).any(axis=1))
+            traces = [power.isel(trainId=i) for i in calibrated]
+            return _trace_cell(power, traces, share_time=True)
 
     @Variable(title="515 nm profile", data="raw")
     def profile_515(self, run, dipole: "self#_dipole"):  # noqa: F821

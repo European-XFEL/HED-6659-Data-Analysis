@@ -1,11 +1,14 @@
 import json
+import logging
 from collections import Counter
 from dataclasses import asdict
+from io import BytesIO
 
 import h5py
 import numpy as np
 import pytest
 import xarray as xr
+from PIL import Image
 
 damnit_context = pytest.importorskip("damnit.context")
 if not hasattr(damnit_context, "Group"):
@@ -137,7 +140,7 @@ class _Camera:
 
 
 def test_visar_context_separates_instances_and_keeps_native_frame_ids(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     built = Counter()
 
@@ -165,7 +168,6 @@ second = VISAR(
     public = (
         "shot",
         "reference",
-        "selection",
         "sweep_time",
         "sweep_delay",
         "sensitivity",
@@ -178,7 +180,8 @@ second = VISAR(
     assert columns["first.sweep_time"]["title"] == "KEPLER 1/Sweep/time"
     assert columns["first.sweep_delay"]["title"] == "KEPLER 1/Sweep/delay"
 
-    results = ctx.execute(_CameraRun(1, "KEPLER1", "VISAR_1w"), 1, 6659, {})
+    with caplog.at_level(logging.INFO, logger=visar_group.__name__):
+        results = ctx.execute(_CameraRun(1, "KEPLER1", "VISAR_1w"), 1, 6659, {})
     assert not results.errors
     assert built == {(1, "KEPLER1"): 1, (1, "VISAR_1w"): 1}
     shot = _values(results, "first.shot")
@@ -213,7 +216,10 @@ second = VISAR(
     assert _values(results, "first.sweep_time").item() == 20
     np.testing.assert_allclose(_values(results, "first.sweep_delay"), [2.0, 3.0, 4.0])
     assert results.cells["first.sweep_delay"].get_summary() == 3.0
-    selection = json.loads(_values(results, "first.selection"))
+    for camera, data in [("KEPLER1", shot), ("VISAR_1w", second)]:
+        message = f"{camera} frame selection: {data.attrs['frame_selection']}"
+        assert caplog.messages.count(message) == 1
+    selection = json.loads(shot.attrs["frame_selection"])
     assert selection["matches"][1]["trigger_id"] == 110
     assert selection["matches"][1]["status"] == "missing"
     shocks = _values(results, "first.shocks")
@@ -508,7 +514,21 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
     ]
     assert _values(results, "laser.power").attrs["units"] == "GW"
 
+    assert _values(results, "laser.profile_1030") is None
     fragment = results.save(tmp_path, 6659, 12)
+    with h5py.File(fragment) as stored:
+        assert "laser.profile_1030" not in stored
+        assert ".reduced/laser.profile_1030" not in stored
+        for name in ("laser.power", "laser.profile_515"):
+            png = stored[f".reduced/{name}"][()].tobytes()
+            with Image.open(BytesIO(png)) as image:
+                pixels = np.asarray(image.convert("RGB"))
+            # Each trace occupies its own row, including a one-sample crop.
+            ink = np.any(pixels != pixels[0, 0], axis=2)
+            top, bottom = np.array_split(ink, 2)
+            assert top.any() and bottom.any()
+            assert not ink[len(ink) // 2].any()
+
     with xr.open_dataset(
         fragment, group="laser.profile_515", engine="h5netcdf"
     ) as profile:
@@ -557,12 +577,6 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
         np.testing.assert_array_equal(
             profile.signal, np.r_[PROFILE_SIGNAL_V[retained], [3.0, 4.0, 7.0][second]]
         )
-    with xr.open_dataset(
-        fragment, group="laser.profile_1030", engine="h5netcdf"
-    ) as missing:
-        assert missing.status.values.tolist() == ["missing"] * 4
-        assert missing.sizes["sample"] == missing.sizes["candidate"] == 0
-        assert missing.sizes["matched_trigger_id"] == 0
     with xr.open_dataarray(
         fragment, group=".preview/laser.profile_515", engine="h5netcdf"
     ) as preview:
@@ -570,6 +584,46 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
         assert preview.attrs["units"] == "V"
         np.testing.assert_array_equal(preview.time, PROFILE_TIME_NS[retained])
         np.testing.assert_array_equal(preview, PROFILE_SIGNAL_V[retained])
+
+
+def test_dipole_single_trace_sparklines(laser_context, monkeypatch, tmp_path):
+    ctx, *_ = laser_context
+    time = [-2.0, 0.0, 5.0]
+    signal = [3.0, 4.0, 7.0]
+    power = xr.DataArray(
+        [[np.nan] * 3, signal, [np.nan] * 3, [np.nan] * 3],
+        coords={"trainId": [100, 120, 140, 160], "time [ns]": time},
+    )
+    monkeypatch.setattr(_Laser, "trace", lambda self: power)
+
+    def profiles(self, *args, **kwargs):
+        return [
+            DipoleProfile(TrainIdMatch(100, (), "missing"), None),
+            _profile(120, 121, time, signal, "ns", "V"),
+            DipoleProfile(TrainIdMatch(140, (), "missing"), None),
+            DipoleProfile(TrainIdMatch(160, (), "missing"), None),
+        ]
+
+    monkeypatch.setattr(_Laser, "profiles", profiles)
+    results = ctx.execute(_LaserRun(100, 120, 140, 160), 12, 6659, {})
+    assert not results.errors
+    with h5py.File(results.save(tmp_path, 6659, 12)) as stored:
+        for name in ("power", "profile_515", "profile_1030"):
+            summary = stored[f".reduced/laser.{name}"]
+            assert summary.attrs["summary_type"] == "trendline"
+            np.testing.assert_array_equal(summary, [time, signal])
+
+
+@pytest.mark.parametrize("samples", [0, 3])
+def test_dipole_skips_uncalibrated_power(laser_context, monkeypatch, samples):
+    ctx, *_ = laser_context
+    power = xr.DataArray(np.full((4, samples), np.nan), dims=("trainId", "time"))
+    monkeypatch.setattr(_Laser, "trace", lambda self: power)
+    results = ctx.execute(_LaserRun(100, 120, 140, 160), 12, 6659, {})
+    assert not results.errors
+    assert _values(results, "laser.power") is None
+    assert results.cells["laser.power"].get_summary() is None
+    assert "laser.triggers" in results.cells
 
 
 def test_dipole_context_without_triggers_writes_no_laser_data(laser_context, tmp_path):

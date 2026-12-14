@@ -32,7 +32,11 @@ train ID. Shock times saves all confirmed shock times and shows the first
 available breakout in the table. Use the trigger_train_id coordinate (or
 the per-array attribute for multiple shots) to join triggered frames to
 DiPOLE data. The field is absent when the shutter alone selected the frames.
-The profile cells retain the association status for each trigger and use the
+DAMNIT logs the frame selection for each camera.
+
+Power and profile cells show a sparkline for one trace, stack multiple
+traces in trigger order, and stay empty when no trace is available.
+Profile cells retain the association status for each trigger and use the
 native time axes. Waveforms are cropped around detected pulses by default
 and record the retained sample range. Set crop_profiles=False in DiPOLE to
 save full captures.

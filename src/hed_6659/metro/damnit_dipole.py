@@ -73,7 +73,9 @@ class DipoleDamnitData:
                 )
             profiles = self.profiles.setdefault(wavelength, {})
             profiles[shot.trigger_id] = DipoleProfile(match, waveform)
-            cells[f"dipole_analysis.profile_{wavelength}"] = _profile_cell_from_matches(
+            cell = _profile_cell_from_matches(
                 [profiles[tid] for tid in sorted(profiles)], wavelength, 1
             )
+            if cell is not None:
+                cells[f"dipole_analysis.profile_{wavelength}"] = cell
         return cells

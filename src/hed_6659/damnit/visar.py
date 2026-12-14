@@ -4,6 +4,7 @@
 # ruff: noqa: F821
 
 import json
+import logging
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 from hed_6659.visar import VISAR as build_visar
 from hed_6659.visar import VISAR_DEVICES, OffsetWindow
 from hed_6659.visar.devices import KEPLER_CAMERAS
+
+log = logging.getLogger(__name__)
 
 _FEL_COLOR = "#E76AFF"
 
@@ -239,13 +242,19 @@ class VISAR:
             run[detector]
         except (SourceNameError, PropertyNameError):
             return None
-        return build_visar(
+        analysis = build_visar(
             run,
             self.camera,
             config_file=self.calibration_file,
             camera_windows=self.camera_windows,
             dipole_windows=self.dipole_windows,
         )
+        log.info(
+            "%s frame selection: %s",
+            self.camera,
+            analysis.dataset.attrs["frame_selection"],
+        )
+        return analysis
 
     @Variable(transient=True)
     def frames(self, run, analysis: "self#analysis"):
@@ -253,12 +262,6 @@ class VISAR:
         if self.camera in KEPLER_CAMERAS and frames.sizes["trainId"]:
             return _crop_kepler_frames(frames)
         return frames
-
-    @Variable(title="Frame selection")
-    def selection(self, run, analysis: "self#analysis"):
-        """Show the selection method and retain per-trigger match diagnostics."""
-        data = analysis.dataset.attrs["frame_selection"]
-        return Cell(data, summary_value=json.loads(data)["method"].replace("_", " "))
 
     @Variable(title="Shot")
     def shot(self, run, frames: "self#frames", analysis: "self#analysis"):

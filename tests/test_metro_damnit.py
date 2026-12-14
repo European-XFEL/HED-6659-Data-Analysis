@@ -23,6 +23,7 @@ from damnit.backend.db import DamnitDB
 from hed_6659.metro.damnit import _Writer
 from hed_6659.metro.daq import DAQ_STATE, PROPOSAL_NUMBER, RUN_NUMBER
 from hed_6659.metro.visar import DIPOLE_DELAY, DIPOLE_ENERGY, DIPOLE_TRIGGER, SHUTTER
+from hed_6659.visar.association import TrainIdMatch
 from hed_6659.visar.devices import VISAR_DEVICES
 from hed_6659.visar.metro_stream import FrameEvidence, ShotResult
 
@@ -33,6 +34,27 @@ def daq(proposal=9876, run=7, state="ACQUIRING"):
         f"karabo#{PROPOSAL_NUMBER}": proposal,
         f"karabo#{RUN_NUMBER}": run,
     }
+
+
+def test_publisher_waits_for_a_usable_profile(tmp_path):
+    writer = _Writer(9876, 7, tmp_path)
+    scope = "DiPOLE/515nm/CH1"
+    missing = TrainIdMatch(100, (), "missing")
+    shot = ShotResult(100, 7, {scope: missing}, {}, np.empty(0), None)
+    assert writer._cells("dipole", {"profile_shots": {scope: shot}}) == {}
+
+    match = TrainIdMatch(120, (121,), "matched", 121, 1)
+    wave = xr.DataArray(
+        [0.0, 1.0, 0.0],
+        coords={"sample": [-1.0, 0.0, 1.0]},
+        attrs={"time_units": "ns", "source_sample_start": 0, "source_sample_count": 3},
+    )
+    frames = {scope: FrameEvidence(payload=wave)}
+    shot = ShotResult(120, 7, {scope: match}, frames, np.empty(0), None)
+    cells = writer._cells("dipole", {"profile_shots": {scope: shot}})
+    profile = cells["dipole_analysis.profile_515"]
+    assert profile.data.status.values.tolist() == ["missing", "matched"]
+    np.testing.assert_array_equal(profile.get_summary(), [wave.sample, wave])
 
 
 def test_publisher_marks_fel_in_shot_thumbnail(tmp_path, monkeypatch):
@@ -204,7 +226,9 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
     np.testing.assert_array_equal(result["dipole_analysis.triggers"].read(), [100])
     assert result["dipole_analysis.energy"].summary() == 35.0
     assert result["dipole_analysis.delay"].summary() == 2.5
-    profile = result["dipole_analysis.profile_1030"].read()
+    profile_cell = result["dipole_analysis.profile_1030"]
+    np.testing.assert_array_equal(profile_cell.summary(), [time_axis, 2 * time_axis])
+    profile = profile_cell.read()
     np.testing.assert_array_equal(profile.recorded_train_id, [101])
     np.testing.assert_array_equal(profile.trainId, [100])
     np.testing.assert_array_equal(profile.time, time_axis)
