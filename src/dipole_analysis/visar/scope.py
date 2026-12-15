@@ -10,6 +10,17 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 
 SCOPE = "HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST"
 OUTPUT = f"{SCOPE}:output"
+PROFILE_SCOPE = "HED_DIPOLE/SCOPE/PROFILES_1030"
+CH5_SIGNAL = (f"{PROFILE_SCOPE}:ch5.output", "data.signal")
+CH1_CORRECTED = (OUTPUT, "ch1.corrected")
+
+
+def power_scope_key(run):
+    """Choose by run creation year. For undated runs use CH5 if recorded."""
+    date = run.run_metadata().get("creationDate")
+    if date:
+        return CH5_SIGNAL if int(date[:4]) >= 2026 else CH1_CORRECTED
+    return CH5_SIGNAL if CH5_SIGNAL[0] in run.instrument_sources else CH1_CORRECTED
 
 
 def scope_layout(ch4, points, trigger_level):
@@ -136,7 +147,7 @@ def _physical_run(run, key, index):
     with DataCollection.from_paths(
         sorted(index), is_single_run=True, parallelize=False
     ) as physical:
-        raw_key = physical[OUTPUT, "ch1.corrected"]
+        raw_key = physical[CH1_CORRECTED]
         tags = key.train_id_coordinates()
         if not np.array_equal(tags, raw_key.train_id_coordinates()):
             raise ValueError(
@@ -234,8 +245,8 @@ def _require_matching_channels(reference, channel, name):
         raise ValueError(f"{name} and CH1 have different acquisition indexes or shapes")
 
 
-def _control_value(run, key):
-    values = np.unique(run[SCOPE, key].ndarray())
+def _control_value(run, key, device=SCOPE):
+    values = np.unique(run[device, key].ndarray())
     if values.size != 1:
         raise ValueError(f"Scope requires one {key}")
     return values[0]
@@ -293,7 +304,7 @@ class ScopeAcquisitions:
 
 def decode_scope(run, *, additional_channels=(), validate_markers=False):
     """Decode raw scope storage and optionally check CH4 on unpacked rows."""
-    key = run[OUTPUT, "ch1.corrected"]
+    key = run[CH1_CORRECTED]
     return _decode_scope(run, key, additional_channels, validate_markers)
 
 
@@ -319,20 +330,41 @@ def _decode_scope(run, key, additional_channels, validate_markers):
     return ScopeAcquisitions(signal.tags, signal.points, channels, layout)
 
 
-def read_scope(run):
-    """Prepare CH1 acquisitions with the scope sample rate in Hz.
+class _ProfileAcquisitions:
+    """CH5 stores one complete, already corrected signal per acquisition."""
 
-    The collection must include the complete scope acquisition index. A
-    packed acquisition can start in a row indexed under an earlier train ID.
+    def __init__(self, key):
+        self._key = key
+        self.tags = key.train_id_coordinates()
+        self.sample_rate = None
+
+    def read(self, tag):
+        stored_tag, samples = self._key.train_from_id(tag)
+        if stored_tag != tag or samples.ndim != 1:
+            raise ValueError(f"Expected one CH5 signal at train {tag}")
+        return samples, tag, 0
+
+
+def read_scope(run):
+    """Prepare power acquisitions with the scope sample rate in Hz.
+
+    Before 2026 the collection must include the complete CH1 acquisition
+    index. A packed acquisition can start in a row under an earlier train ID.
     """
+    source_key = power_scope_key(run)
     try:
-        key = run[OUTPUT, "ch1.corrected"]
+        key = run[source_key]
     except (SourceNameError, PropertyNameError):
         return None
     try:
-        scope = _decode_scope(run, key, (), False)
+        if source_key == CH5_SIGNAL:
+            scope = _ProfileAcquisitions(key)
+            device = PROFILE_SCOPE
+        else:
+            scope = _decode_scope(run, key, (), False)
+            device = SCOPE
         if len(scope.tags):
-            sample_rate = _control_value(run, "samplerate")
+            sample_rate = _control_value(run, "samplerate", device)
             if (
                 np.asarray(sample_rate).dtype.kind not in "iuf"
                 or not np.isfinite(sample_rate)

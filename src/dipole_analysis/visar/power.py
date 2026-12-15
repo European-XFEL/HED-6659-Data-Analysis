@@ -52,7 +52,7 @@ def _extract_pulse(samples, energy, dt_ns, threshold_sigma, margin_ns):
 def power_traces(
     scope, triggers, shot_frames, windows, energy, threshold_sigma, margin
 ):
-    """Align CH1 power with the native train IDs of the supplied energy rows."""
+    """Align scope power with the native train IDs of the supplied energy rows."""
     matches = match_train_ids(triggers, () if scope is None else scope.tags, windows)
     frames = energy.trainId.values.tolist()
     row_by_frame = {frame: row for row, frame in enumerate(frames)}

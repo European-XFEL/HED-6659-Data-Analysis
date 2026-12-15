@@ -29,7 +29,7 @@ from .axes import _time_polynomial, space_axis_um, time_axis_ns
 from .devices import BINNED_VISAR_CAMERAS, KEPLER_CAMERAS, VISAR_DEVICES
 from .image import build_dewarp_maps, correct_binned_image, correct_kepler_image
 from .power import power_traces
-from .profiles import DipoleProfile, read_dipole_profiles
+from .profiles import DipoleProfile, profile_offset_window, read_dipole_profiles
 from .result import VISARResult
 from .scope import read_scope
 from .run_association import DIPOLE_SCALAR_KEYS, dipole_offset_windows
@@ -172,7 +172,8 @@ class DIPOLE(SaveFriend):
     """Align DiPOLE controls and scope traces with shots or camera frames.
 
     Energy, delay and power traces use the exact physical trigger tag by
-    default. For a power trace, `dipole_windows` applies to the logical
+    default, except for the +1 power trace offset on proposal 11658.
+    For a power trace, `dipole_windows` applies to the logical
     acquisition tag after unpacking. For each control, it applies to the
     recorded control tag.
     Shutter-selected shots use the camera's recorded tag directly, as does the
@@ -341,8 +342,11 @@ class DIPOLE(SaveFriend):
             raise ValueError("margin must be finite and nonnegative")
         if not hasattr(self, "_scope"):
             self._scope = read_scope(self.run) if self._trigger_ids else None
+        windows = self._dipole_windows.get("dipole_trace")
+        if windows is None:
+            windows = (profile_offset_window(self.proposal_number, 1030),)
         return power_traces(
-            self._scope, self._trigger_ids, self._shot_frames, self._dipole_windows["dipole_trace"],
+            self._scope, self._trigger_ids, self._shot_frames, windows,
             self.energy(), threshold_sigma, margin,
         )
 
@@ -353,6 +357,8 @@ class DIPOLE(SaveFriend):
     def trace(self, threshold_sigma: float = 3.0, margin: float = 5):
         """Return one power trace per shot row, with time in ns relative to pulse onset.
 
+        Runs from 2026 use PROFILES_1030 CH5 data.signal directly. Earlier
+        runs use TEXTRONIX_TEST ch1.corrected. Both use energy2W for scaling.
         A shot is associated with a logical scope acquisition before pulse
         detection. Missing acquisitions, undetected pulses and reference rows
         have no finite power samples. The durations attribute follows trainId
@@ -1240,7 +1246,8 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
         dipole_windows (mapping, optional): OffsetWindow sequences for
             `dipole_energy`, `dipole_delay` and `dipole_trace` (logical scope
             acquisition tags). Each defaults to an exact match
-            at the physical trigger ID. The camera's `dipole.energy()` and
+            at the physical trigger ID except for the +1 power trace offset
+            on proposal 11658. The camera's `dipole.energy()` and
             `dipole.delay()` expose those values at its recorded frame IDs.
             Unresolved shot measurements are NaN.
 

@@ -22,6 +22,9 @@ class RecordedRun:
         self.train_ids = list(triggers)
         self.observations = observations
 
+    def run_metadata(self):
+        return {"creationDate": "20241128T105717Z"}
+
     def __getitem__(self, key):
         if key == (TRIGGER_SOURCE, "sequenceStart"):
             return SimpleNamespace(ndarray=lambda: np.array(self.train_ids, np.uint64))
@@ -129,6 +132,16 @@ def test_dipole_sources_use_their_own_native_tags_and_keep_duplicate_entries():
             TrainIdMatch(100, (), "missing"),
             TrainIdMatch(110, (111,), "matched", 111, 1),
         ],
+    }
+
+
+def test_trace_association_uses_ch5_tags_from_2026():
+    signal = ("HED_DIPOLE/SCOPE/PROFILES_1030:ch5.output", "data.signal")
+    run = RecordedRun([100], {TRACE_KEY: [100], signal: [101]})
+    run.run_metadata = lambda: {"creationDate": "20260101T000000Z"}
+
+    assert associate_run(run, {"dipole_trace": [OffsetWindow(0, 1)]}) == {
+        "dipole_trace": [TrainIdMatch(100, (101,), "matched", 101, 1)]
     }
 
 

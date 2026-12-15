@@ -19,6 +19,13 @@ _CHANNEL_COUNTS = {515: 4, 1030: 8}
 _P11658_WINDOWS = {515: OffsetWindow(0, 1), 1030: OffsetWindow(1, 1)}
 
 
+def profile_offset_window(proposal, wavelength_nm):
+    """Default scope offset for channels matched by train ID."""
+    if proposal == 11658:
+        return _P11658_WINDOWS[wavelength_nm]
+    return OffsetWindow(0, 0)
+
+
 @dataclass(frozen=True)
 class DipoleProfile:
     """Association result and native waveform for one physical DiPOLE trigger."""
@@ -212,12 +219,7 @@ def read_dipole_profiles(
     else:
         association_method = "offset_window"
         if windows is None:
-            window = (
-                _P11658_WINDOWS[wavelength_nm]
-                if proposal == 11658
-                else OffsetWindow(0, 0)
-            )
-            windows = (window,)
+            windows = (profile_offset_window(proposal, wavelength_nm),)
         matches = match_train_ids(triggers, observed, windows)
 
     matched_tags = [

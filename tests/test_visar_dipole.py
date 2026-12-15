@@ -439,6 +439,22 @@ def test_trace_parameters_preserve_onset_and_export_defaults(
         )
 
 
+def test_missing_ch5_signal_does_not_use_other_traces(recorded_run):
+    run = recorded_run([100], energy=[(100, 12)])
+    run.run_metadata = lambda: {"creationDate": "20260101T000000Z"}
+    source = "HED_DIPOLE/SCOPE/PROFILES_1030:ch5.output"
+    run.instrument_sources.add(source)
+    run.keys[source, "data.corrected"] = RecordedKey([100], [10])
+    run.keys["HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", "ch1.corrected"] = (
+        RecordedKey([100], [20])
+    )
+
+    trace = DIPOLE(None, run).trace()
+
+    assert trace.shape == (1, 0)
+    assert association_matches(trace)[0]["status"] == "missing"
+
+
 def test_no_scope_keeps_rows_and_allows_scalar_export(recorded_run, tmp_path):
     dipole = DIPOLE(
         None, recorded_run([100, 120], energy=[(100, 12)], delay=[(120, 4)])

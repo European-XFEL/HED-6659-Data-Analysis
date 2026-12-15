@@ -8,6 +8,7 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 from ..utils import dipole_trigger
 from .association import OffsetWindow, TrainIdMatch, _ordered_windows, match_train_ids
 from .devices import VISAR_DEVICES
+from .scope import power_scope_key
 
 DIPOLE_SCALAR_KEYS = {
     "dipole_energy": ("APP_DIPOLE/MDL/DIPOLE_DIAGNOSTIC", "energy2W"),
@@ -17,17 +18,14 @@ DIPOLE_SCALAR_KEYS = {
 _SOURCE_KEYS = {
     **{name: device["detector"] for name, device in VISAR_DEVICES.items()},
     **DIPOLE_SCALAR_KEYS,
-    "dipole_trace": ("HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST:output", "ch1.corrected"),
 }
 
 
 def dipole_offset_windows(source_windows):
-    """Resolve per-channel windows, defaulting to the authoritative trigger tag."""
-    windows = {
-        name: (OffsetWindow(0, 0),) for name in (*DIPOLE_SCALAR_KEYS, "dipole_trace")
-    }
+    """Validate overrides. Resolve the scope default when reading the trace."""
+    windows = {name: (OffsetWindow(0, 0),) for name in DIPOLE_SCALAR_KEYS}
     for name, configured in (source_windows or {}).items():
-        if name not in windows:
+        if name not in windows and name != "dipole_trace":
             raise ValueError(f"Unknown channel in dipole_windows: {name}")
         windows[name] = _ordered_windows(configured)
     return windows
@@ -68,7 +66,10 @@ def associate_run(
             ],
         })
     """
-    unknown = source_windows.keys() - _SOURCE_KEYS.keys()
+    keys = _SOURCE_KEYS.copy()
+    if "dipole_trace" in source_windows:
+        keys["dipole_trace"] = power_scope_key(run)
+    unknown = source_windows.keys() - keys.keys()
     if unknown:
         raise ValueError(
             f"Unknown VISAR association sources: {', '.join(sorted(unknown))}"
@@ -76,8 +77,6 @@ def associate_run(
 
     triggers = dipole_trigger(run)
     return {
-        name: match_train_ids(
-            triggers, _recorded_train_ids(run, _SOURCE_KEYS[name]), windows
-        )
+        name: match_train_ids(triggers, _recorded_train_ids(run, keys[name]), windows)
         for name, windows in source_windows.items()
     }

@@ -38,11 +38,11 @@ from dipole_views.visar import offset_window, streak_views, trigger_views
 from dipole_views.xrd import PANEL1_DA, PANEL2_DA, VAREX
 
 parameters(
-    visar_calibration_file="",
-    varex_calibration_file="",
-    kepler1_offsets=[1, 1],
-    visar_1w_offsets=[0, 2],
-    visar_2w_offsets=[0, 1],
+    visar_calibration_file="/gpfs/exfel/exp/HED/202601/p009316/usr/Software/tmichela/configuration/visar_calibration_11658.toml",
+    varex_calibration_file="/gpfs/exfel/exp/HED/202601/p009316/usr/Software/tmichela/configuration/varex_calibration_6659.toml",
+    kepler1_offsets=[0, 5],
+    visar_1w_offsets=[0, 5],
+    visar_2w_offsets=[0, 5],
     sample_source="HED_PLAYGROUND/MDL/SamplePositionList_2.actualSampleName",
     varex1_da=PANEL1_DA,
     varex2_da=PANEL2_DA,
