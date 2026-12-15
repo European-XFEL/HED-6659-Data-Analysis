@@ -4,6 +4,10 @@ Live operation follows the DAQ proposal and run. View info/VISAR for the
 shot summary, <camera>/shot for each matched frame and VAREX/shot/varex1
 and varex2 for dark-corrected images. DAMNIT/enabled defaults to false.
 
+VAREX/downsample sets the pixel stride for both shot and preshot panel
+displays. The default is 4 along each axis. Set it to 1 for full resolution
+on the next exposure. Analysis and DAMNIT always use the full panels.
+
 Set the following Metro parameters at startup and reload after changes.
 
 * visar_calibration_file accepts a TOML with [global], [KEPLER1],

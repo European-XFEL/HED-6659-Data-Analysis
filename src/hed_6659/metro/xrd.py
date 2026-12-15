@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from weakref import finalize
 
+import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
@@ -51,12 +52,17 @@ def _panel_status(result):
     )
 
 
-def _panel_image(result, detector):
+def _panel_image(result, detector, downsample):
     panel = result.panels[detector]
     if panel.image is not None:
+        step = max(1, downsample)
         return xr.DataArray(
-            panel.image,
+            panel.image[::step, ::step],
             dims=_PIXELS,
+            coords={
+                dim: np.arange(0, size, step)
+                for dim, size in zip(_PIXELS, panel.image.shape)
+            },
             name=detector,
             attrs={
                 **_attrs(result),
@@ -92,8 +98,9 @@ def _cake_image(result, field, name, units):
 class _ExposureViews(ViewGroup):
     """Select and display products belonging to one physical exposure role."""
 
-    def __init__(self, kind):
+    def __init__(self, kind, varex):
         self.kind = kind
+        self.varex = varex
         super().__init__(prefix=f"VAREX/{kind}/")
 
     @View.Compute_Reduce(name="{prefix}measurement", hidden=True)
@@ -115,12 +122,12 @@ class _ExposureViews(ViewGroup):
         return _panel_status(result)
 
     @View.Image_Reduce(name="{prefix}varex1")
-    def varex1(result: "{prefix}measurement"):
-        return _panel_image(result, "VAREX1")
+    def varex1(self, result: "{prefix}measurement"):
+        return _panel_image(result, "VAREX1", self.varex.downsample)
 
     @View.Image_Reduce(name="{prefix}varex2")
-    def varex2(result: "{prefix}measurement"):
-        return _panel_image(result, "VAREX2")
+    def varex2(self, result: "{prefix}measurement"):
+        return _panel_image(result, "VAREX2", self.varex.downsample)
 
     @View.Image_Reduce(name="{prefix}projection")
     def projection(result: "{prefix}measurement"):
@@ -170,6 +177,8 @@ class VAREX(ViewGroup):
     recorded exposure's own event.
     """
 
+    downsample: Parameter = 4
+
     def __init__(
         self,
         calibration_file,
@@ -191,9 +200,11 @@ class VAREX(ViewGroup):
         if replay_run is None:
             panel1 += f"@{panel1_da}"
             panel2 += f"@{panel2_da}"
-        super().__init__(panel1=panel1, panel2=panel2, sample_source=sample_source)
-        _ExposureViews("preshot")
-        _ExposureViews("shot")
+        super().__init__(
+            prefix="VAREX/", panel1=panel1, panel2=panel2, sample_source=sample_source
+        )
+        _ExposureViews("preshot", self)
+        _ExposureViews("shot", self)
 
     @cached_property
     def stream(self):

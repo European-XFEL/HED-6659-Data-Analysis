@@ -58,6 +58,7 @@ def test_hed_context_uses_live_instruments_without_a_proposal():
         "VAREX/shockFraction",
     } <= ctx.views.keys()
     assert not ctx.parameters["DAMNIT/enabled"]
+    assert ctx.parameters["VAREX/downsample"] == 4
 
 
 def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
@@ -75,14 +76,17 @@ def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
             "view#info/VISAR",
         ),
     )
-    dark = np.full((8, 8), 20, dtype=np.uint16)
+    dark = np.full((8, 10), 20, dtype=np.uint16)
+    pattern = np.arange(dark.size, dtype=np.uint16).reshape(dark.shape)
     send(0, 100, 0, event(100, panel1=dark, panel2=dark + 2))
-    trigger = event(101, panel1=dark + 5, panel2=dark + 1, shot=True)
+    trigger = event(101, panel1=dark + pattern, panel2=dark + 1, shot=True)
     out = send(1, 101, 1, {**trigger, f"karabo#{sample}": "foil"})
     assert PREFIX + "shot/intensity" not in out
-    for number, signal in ((1, 5), (2, -1)):
+    for number, signal in ((1, pattern[::4, ::4]), (2, -1)):
         panel = out[PREFIX + f"shot/varex{number}"]
         np.testing.assert_array_equal(panel, signal)
+        np.testing.assert_array_equal(panel["Row [px]"], [0, 4])
+        np.testing.assert_array_equal(panel["Column [px]"], [0, 4, 8])
         assert panel.attrs["sample"] == "foil"
         assert panel.attrs["proposal"] == 9876
         assert panel.attrs["run_number"] == 7
@@ -121,6 +125,7 @@ def test_replay_parameters_select_instrument_setup_independently_of_proposal():
     assert str(ctx.views["VAREX/event"].args["panel1"]) == PANEL.format(1)
     assert str(ctx.views["VAREX/event"].args["panel2"]) == PANEL.format(2)
     assert ctx.parameters["proposal"] == 9876
+    assert ctx.parameters["VAREX/downsample"] == 4
     assert "DAMNIT/status" not in ctx.views
 
 
@@ -212,6 +217,7 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
             "replay_run": 7,
             "visar_calibration_file": str(calibration),
             "varex_calibration_file": "small.toml",
+            "VAREX/downsample": 2,
             # Finalize the VISAR summary on the same train as the exposure.
             **{f"{camera.lower()}_offsets": [0, 0] for camera in CAMERAS},
         },
@@ -246,7 +252,7 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
         assert PREFIX + other + "/trainId" not in out
         for index, values in ((1, panel1), (2, panel2)):
             frame = out[prefix + f"varex{index}"]
-            np.testing.assert_array_equal(frame, values)
+            np.testing.assert_array_equal(frame, values[::2, ::2])
             assert tuple(frame.attrs["dark_train_ids"]) == (100, 101)
             assert frame.attrs["run_number"] == 7
         projection = np.rot90(np.fliplr(panel1), 1) + np.rot90(np.fliplr(panel2), 3)
@@ -299,6 +305,7 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
     )
 
     # The next replay lap reuses the train IDs and has its own dark correction.
+    send.set_parameters({"VAREX/downsample": 1})
     send(1, 100, 4, event(100, panel1=dark + 10, panel2=dark + 10))
     out = send(
         0, 103, 5, event(103, panel1=dark + 10 + pattern, panel2=dark + 10, shot=True)
@@ -334,9 +341,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         for kind, value in observations:
             if kind == "xrd":
                 result, _ = value
-                submitted.append(
-                    (self.proposal, self.run, result.proposal, result.train_id)
-                )
+                submitted.append((self.proposal, self.run, result))
         return f"r{self.run}: submitted"
 
     monkeypatch.setattr(_Writer, "publish", collect_xrd)
@@ -414,17 +419,19 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     assert PREFIX + "shockFraction" not in next_run
     for field in ("varex1", "varex2"):
         frame = next_run[PREFIX + "shot/" + field]
-        np.testing.assert_array_equal(frame, np.full(dark.shape, 4))
+        np.testing.assert_array_equal(frame, [[4]])
         assert frame.attrs["train_id"] == 54
         assert frame.attrs["proposal"] == 9877
         assert tuple(frame.attrs["dark_train_ids"]) == (53,)
     assert PREFIX + "shot/varex1" not in partial
     assert PREFIX + "shot/intensity" not in partial
     assert PREFIX + "shockFraction" not in partial
-    np.testing.assert_array_equal(
-        partial[PREFIX + "shot/varex2"], np.full(dark.shape, -5)
-    )
+    np.testing.assert_array_equal(partial[PREFIX + "shot/varex2"], [[-5]])
     while not submitted and monotonic() < deadline:
         train(tid, 9, proposal=9877)
         tid += 1
-    assert submitted == [(9877, 9, 9877, 56)]
+    [(proposal, run, result)] = submitted
+    assert (proposal, run, result.proposal, result.train_id) == (9877, 9, 9877, 56)
+    np.testing.assert_array_equal(
+        result.panels["VAREX2"].image, np.full(dark.shape, -5)
+    )

@@ -33,9 +33,11 @@ are recorded at trigger +10 (515 nm) and trigger +1 (1030 nm).
 The 515 nm view shows the complete capture for comparison with the scope.
 Use each scope's matchStatus to check its trigger and recorded train IDs.
 
-On proposal 6659, VAREX/preshot and VAREX/shot show dark-corrected native
-detector images, the virtual-detector projection, the q/azimuth cake and
-the q lineout (intensity, count and sigma). VAREX/shockFraction fits the shot
+On proposal 6659, VAREX/preshot and VAREX/shot show dark-corrected panel
+images, the virtual-detector projection, the q/azimuth cake and the q lineout
+(intensity, count and sigma). VAREX/downsample sets the pixel stride for
+both panel displays only. The default is 4 along each axis. Set it to 1 for
+full resolution on the next exposure. VAREX/shockFraction fits the shot
 against the preceding preshot. VAREX/scaledPreshot and VAREX/difference give
 the fitted contribution and signed residual. VAREX/shotVsScaledPreshot
 overlays the shot and fitted preshot lineouts. Live integration runs in the
