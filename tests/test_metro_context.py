@@ -10,6 +10,7 @@ pytest.importorskip("metropc.frontend")
 
 import metropc.euxfel  # noqa: F401
 import toml
+from dipole_views import devices
 from dipole_views.visar import (
     DIPOLE_DELAY,
     DIPOLE_ENERGY,
@@ -19,19 +20,28 @@ from dipole_views.visar import (
 )
 from metropc.frontend import Context
 
+from dipole_analysis.varex_sources import VAREX_SOURCES
 from dipole_analysis.visar.devices import VISAR_DEVICES
 from tests.conftest import CONTEXT
 from tests.test_visar_shocks import fringe_images
 
 
-def test_copied_contexts_load_without_worker_dependencies(tmp_path):
-    directory = shutil.copytree(CONTEXT.parent, tmp_path / "metro")
+def test_metro_template_matches_recorded_sources():
+    assert devices.VISAR_DEVICES == VISAR_DEVICES
+    assert devices.VAREX_SOURCES == VAREX_SOURCES
+
+
+def test_moved_contexts_load_without_worker_dependencies(tmp_path):
+    copy = shutil.copytree(CONTEXT.parent, tmp_path / "metro", symlinks=True)
+    directory = copy.rename(tmp_path / "experiment")
+    assert not (directory / "dipole_analysis").is_symlink()
     cameras = ("KEPLER1", "KEPLER2", "VISAR_2w", "VISAR_1w", "SOP")
     calibration = directory / "calibration.toml"
     calibration.write_text(toml.dumps({name: {} for name in ("global", *cameras)}))
     subprocess.run(
         [
             sys.executable,
+            "-I",
             "-c",
             """
 import sys
@@ -40,7 +50,7 @@ from pathlib import Path
 import metropc.euxfel
 from metropc.frontend import Context
 
-blocked = {'cv2', 'fabio', 'hexrd', 'pyFAI'}
+blocked = {'dipole_analysis', 'damnit', 'cv2', 'fabio', 'hexrd', 'pyFAI'}
 if sys.version_info >= (3, 11):
     blocked.add('toml')
 assert not blocked.intersection(sys.modules)
@@ -51,13 +61,16 @@ for setup, view in [(11658, 'DiPOLE/1030nm/CH1/profile'),
     path = historical if setup else historical.with_name('context.py')
     params = ({'instrument_setup': setup, 'calibration_file': 'calibration.toml'}
               if setup else {'visar_calibration_file': 'calibration.toml'})
-    ctx = Context(path.read_text(), path=str(path), event_alias='train',
-                  parameters=params)
-    import dipole_views
-    assert Path(dipole_views.__file__).parent.parent == path.parent
-    assert 'VISAR/shotSummary' in ctx.views
-    assert 'info/VISAR' in ctx.views
-    assert view in ctx.views
+    for replay in (False, True):
+        if replay:
+            params.update(proposal=setup or 1234, replay_run=1111)
+        ctx = Context(path.read_text(), path=str(path), event_alias='train',
+                      parameters=params, features=['replay'] if replay else [])
+        import dipole_views
+        assert Path(dipole_views.__file__).parent.parent == path.parent
+        assert 'VISAR/shotSummary' in ctx.views
+        assert 'info/VISAR' in ctx.views
+        assert view in ctx.views
 """,
             str(directory / CONTEXT.name),
         ],
@@ -160,10 +173,9 @@ def test_staged_shot_info_updates_only_for_the_matching_varex_shot(stages, tmp_p
     calibration = tmp_path / "synthetic.toml"
     calibration.write_text("[global]\n[KEPLER1]\n")
     send = stages(
-        "from dipole_views.visar import streak_views\n"
-        "from dipole_analysis.visar import OffsetWindow\n"
+        "from dipole_views.visar import offset_window, streak_views\n"
         f"streak_views(6659, {str(calibration)!r}, replay_run=7, "
-        "camera_windows={'KEPLER1': [OffsetWindow(1, 1)]})\n"
+        "camera_windows={'KEPLER1': [offset_window(1, 1)]})\n"
         "@View.Compute_Reduce(name='VAREX/shotInfo', hidden=True)\n"
         "def xrd(tid: 'internal#train_id'):\n"
         "    if tid in (100, 203, 302):\n"
@@ -241,10 +253,9 @@ def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):
         )
     )
     source = (
-        "from dipole_views.visar import streak_views\n"
-        "from dipole_analysis.visar import OffsetWindow\n"
+        "from dipole_views.visar import offset_window, streak_views\n"
         f"streak_views(11658, {str(calibration)!r}, replay_run=1, "
-        "camera_windows={'KEPLER1': [OffsetWindow(1, 1)]})"
+        "camera_windows={'KEPLER1': [offset_window(1, 1)]})"
     )
     prefix = "view#KEPLER1/"
     send = stages(source, subscriptions=(prefix + "shot", prefix + "matchStatus"))

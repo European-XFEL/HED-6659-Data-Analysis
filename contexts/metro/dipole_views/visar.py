@@ -5,17 +5,15 @@
 
 from functools import lru_cache, partial
 from html import escape
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from dipole_analysis.visar import OffsetWindow
-from dipole_analysis.visar.axes import _time_polynomial, space_axis_um, time_axis_ns
-from dipole_analysis.visar.devices import KEPLER_CAMERAS, VISAR_DEVICES
-
 from .daq import ACQUISITION, RUN_NUMBER
+from .devices import VISAR_DEVICES
 from .shot_summary import render_shot, render_varex
 
 DIPOLE_TRIGGER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"
@@ -151,6 +149,7 @@ class StreakCamera(ViewGroup):
         )
 
     def _correct(self, image, sweep):
+        from dipole_analysis.visar.devices import KEPLER_CAMERAS
         from dipole_analysis.visar.image import (
             correct_binned_image,
             correct_kepler_image,
@@ -167,6 +166,12 @@ class StreakCamera(ViewGroup):
 
     def calibrated(self, image, timing):
         """Calibrate with frame-local sweep data and trigger-local laser delay."""
+        from dipole_analysis.visar.axes import (
+            _time_polynomial,
+            space_axis_um,
+            time_axis_ns,
+        )
+
         attrs = image.attrs.copy()
         attrs.update(timing)
         image = image.assign_attrs(attrs)
@@ -207,6 +212,8 @@ class StreakCamera(ViewGroup):
         return image, time, space
 
     def _display(self, image, time, space, *, breakout=None):
+        from dipole_analysis.visar.devices import KEPLER_CAMERAS
+
         downsample = max(1, self.downsample)
         attrs = image.attrs.copy()
         vlines = {}
@@ -374,7 +381,7 @@ class VISARShotViews(ViewGroup):
     ):
         self.cameras = cameras
         self.windows = windows
-        self.profile_windows = {profile.scope: profile.windows for profile in profiles}
+        self.profile_offsets = {profile.scope: profile.offsets for profile in profiles}
         self.replay_run = replay_run
         self.replay = replay or replay_run is not None
         self.run_id = None
@@ -462,6 +469,7 @@ class VISARShotViews(ViewGroup):
         rate: BUNCH_RATE = None,
         sample: "{sample_source}" = None,
     ):
+        from dipole_analysis.visar import OffsetWindow
         from dipole_analysis.visar.metro_stream import FrameEvidence, ShotStream
 
         tid = int(tid)
@@ -492,7 +500,10 @@ class VISARShotViews(ViewGroup):
             self.references.clear()
             self.summary = None
             self.varex_summary.clear()
-            self.run_windows = self.windows(run_id)
+            self.run_windows = {
+                camera: tuple(OffsetWindow(**spec) for spec in specs)
+                for camera, specs in self.windows(run_id).items()
+            }
             self.fel_max_offset = max(
                 0,
                 max(
@@ -512,8 +523,8 @@ class VISARShotViews(ViewGroup):
             )
             # Scope readout delays must not hold up the camera outputs.
             self.profile_streams = {
-                scope: ShotStream({scope: windows})
-                for scope, windows in self.profile_windows.items()
+                scope: ShotStream({scope: (OffsetWindow(*limits),)})
+                for scope, limits in self.profile_offsets.items()
             }
         self.new_references = {}
         self.shutter_frames = {}
@@ -690,6 +701,21 @@ def trigger_views():
         return float(delay)
 
 
+def offset_window(min_offset, max_offset, *, first_trigger=None, last_trigger=None):
+    """Declare a train offset window without importing the worker library."""
+    for value in (min_offset, max_offset):
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise TypeError("Train offsets must be integers")
+    if min_offset > max_offset:
+        raise ValueError("min_offset must be less than or equal to max_offset")
+    return {
+        "min_offset": min_offset,
+        "max_offset": max_offset,
+        "first_trigger": first_trigger,
+        "last_trigger": last_trigger,
+    }
+
+
 def proposal_windows(proposal, run_id):
     """Inclusive camera tag offsets relative to the physical DiPOLE trigger."""
     if proposal == 11658:
@@ -708,7 +734,7 @@ def proposal_windows(proposal, run_id):
         }
     else:
         raise ValueError(f"Unsupported HED proposal {proposal}")
-    return {camera: (OffsetWindow(*limits),) for camera, limits in offsets.items()}
+    return {camera: (offset_window(*limits),) for camera, limits in offsets.items()}
 
 
 def _load_calibration(calibration_file):
@@ -737,7 +763,7 @@ def streak_views(
     """Install the calibrated streak cameras and shot views for a proposal.
 
     `camera_windows` replaces the proposal defaults with a mapping from camera
-    name to a sequence of inclusive ``OffsetWindow`` objects. For a new
+    name to a sequence of inclusive ``offset_window`` declarations. For a new
     proposal, pass None for `proposal` and supply both `camera_windows` and
     the Karabo property path `sample_source`. With `calibration_file=None`,
     frames use pixel coordinates.

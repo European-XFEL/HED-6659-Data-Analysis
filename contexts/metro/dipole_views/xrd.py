@@ -13,9 +13,8 @@ import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from dipole_analysis.varex_sources import VAREX_SOURCES
-
 from .daq import ACQUISITION, RUN_NUMBER
+from .devices import VAREX_SOURCES
 from .visar import (
     DIPOLE_TRIGGER,
     FEL_TRAINS,

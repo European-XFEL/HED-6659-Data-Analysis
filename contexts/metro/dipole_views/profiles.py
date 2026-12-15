@@ -7,12 +7,6 @@ import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from dipole_analysis.visar import OffsetWindow
-from dipole_analysis.visar.profile_window import (
-    select_profile_waveform,
-    validate_profile_time_window,
-)
-
 
 class ProfileScope(ViewGroup):
     """Display matched scope captures with their native time axis.
@@ -28,18 +22,27 @@ class ProfileScope(ViewGroup):
             raise ValueError(f"Unknown profile channel {channel} at {wavelength_nm} nm")
         if window_ns is not None and not crop:
             raise ValueError("A fixed profile window requires crop=True")
-        self.window_ns = (
-            None if window_ns is None else validate_profile_time_window(window_ns)
-        )
+        if window_ns is not None:
+            bounds = np.asarray(window_ns)
+            if bounds.shape != (2,) or bounds.dtype.kind not in "iuf":
+                raise ValueError(
+                    "A profile time window requires two numeric bounds in ns"
+                )
+            if not np.isfinite(bounds).all() or bounds[0] >= bounds[1]:
+                raise ValueError(
+                    "A profile time window requires finite bounds with start < stop"
+                )
+            window_ns = tuple(map(float, bounds))
+        self.window_ns = window_ns
         self.crop = crop
         self.scope = f"DiPOLE/{wavelength_nm}nm/CH{channel}"
         if wavelength_nm == 515 and channel == 1:
             # The laser pulse appears in the next 1 Hz capture after the trigger.
-            self.windows = (OffsetWindow(10, 10),)
+            self.offsets = (10, 10)
         elif wavelength_nm == 515:
-            self.windows = (OffsetWindow(0, 1),)
+            self.offsets = (0, 1)
         else:
-            self.windows = (OffsetWindow(1, 1),)
+            self.offsets = (1, 1)
         device = f"HED_DIPOLE/SCOPE/PROFILES_{wavelength_nm}"
         super().__init__(
             prefix=f"{self.scope}/",
@@ -57,6 +60,8 @@ class ProfileScope(ViewGroup):
         unit: "{unit}",
         tid: "internal#train_id",
     ):
+        from dipole_analysis.visar.profile_window import select_profile_waveform
+
         signal, time = np.asarray(signal), np.asarray(time)
         if (
             int(tag) != tid

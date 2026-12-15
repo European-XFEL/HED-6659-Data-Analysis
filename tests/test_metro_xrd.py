@@ -103,17 +103,20 @@ def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
     assert "VAREX2 available (1 darks)" in out["view#info/VISAR"]
 
 
-def test_replay_parameters_select_instrument_setup_independently_of_proposal():
-    source = CONTEXT.read_text().replace(
-        "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml",
-        str(CONTEXT.parents[2] / "scripts" / "visar_calibration_values.toml"),
-    )
+def test_replay_parameters_select_instrument_setup_independently_of_proposal(tmp_path):
+    calibration = tmp_path / "calibration.toml"
+    calibration.write_text("[global]\n[KEPLER1]\n[KEPLER2]\n[SOP]\n[VISAR_1w]\n")
     ctx = Context(
-        source,
+        CONTEXT.read_text(),
         path=str(CONTEXT),
         event_alias="train",
         features=["replay"],
-        parameters={"instrument_setup": 6659, "proposal": 9876, "replay_run": 1111},
+        parameters={
+            "instrument_setup": 6659,
+            "proposal": 9876,
+            "replay_run": 1111,
+            "calibration_file": str(calibration),
+        },
     )
     assert {
         "KEPLER2/shot",

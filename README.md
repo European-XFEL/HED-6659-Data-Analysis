@@ -9,8 +9,7 @@ same revision as the installed library.
 
 From a clean checkout, install the library in DAMNIT's context Python and
 the Metro worker environment. The `damnit` extra includes the dependencies
-for publishing from Metro. The Metro frontend also needs to be able to
-import `dipole_analysis`. Use the facility's Metro environment for `metropc`.
+for publishing from Metro. Use the facility's Metro environment for `metropc`.
 
 ```sh
 python -m pip install '.[damnit]'
@@ -23,7 +22,7 @@ merge the relevant imports and declarations with the existing file.
 
 ```sh
 cp -r contexts/damnit/{context.py,dipole_groups} "$DAMNIT_DIR/"
-cp -r contexts/metro/{context.py,dipole_views} "$METRO_DIR/"
+cp -r contexts/metro/. "$METRO_DIR/"
 git rev-parse HEAD | tee "$DAMNIT_DIR/dipole_analysis.rev" "$METRO_DIR/dipole_analysis.rev"
 ```
 
@@ -44,15 +43,24 @@ when it runs the context.
 
 ### Metro
 
+You can move or copy the whole [Metro directory](contexts/metro) to any path
+visible to the frontend and workers. Keep `dipole_views` beside the context
+files. It includes the camera and panel paths in `dipole_views/devices.py`.
+When switching between copies, start a fresh Metro process with the new
+context path so Python loads the view definitions from that copy.
+
+The Karabo frontend can load the context without `dipole_analysis`. The
+workers need the installed library. For an editable install, keep the
+library's source checkout in place.
+
 [context.py](contexts/metro/context.py) defines the HED setup with KEPLER1,
 two VISAR cameras and two VAREX panels. Set the calibration TOML paths,
 train offsets, sample property and DA routes at startup. Relative TOML paths
-start in the context directory. Keep [dipole_views](contexts/metro/dipole_views)
-beside the context so Metro can reload the view definitions.
+start in the context directory. Copy those files too or update their paths.
 
-For the earlier 6659 or 11658 configurations, copy
-[context_6659_11658.py](contexts/metro/context_6659_11658.py) alongside
-`dipole_views` and pass that file to `extra-metropc-run`. Set
+For the earlier 6659 or 11658 configurations, pass
+[context_6659_11658.py](contexts/metro/context_6659_11658.py) to
+`extra-metropc-run`. Set
 `instrument_setup` and `calibration_file` for the recorded setup.
 
 Live publishing is off by default. Before enabling `DAMNIT/enabled`, check

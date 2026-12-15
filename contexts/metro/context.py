@@ -34,10 +34,8 @@ publishes to DAMNIT.
 from pathlib import Path
 
 from dipole_views.damnit import DamnitPublisher
-from dipole_views.visar import streak_views, trigger_views
+from dipole_views.visar import offset_window, streak_views, trigger_views
 from dipole_views.xrd import PANEL1_DA, PANEL2_DA, VAREX
-
-from dipole_analysis.visar import OffsetWindow
 
 parameters(
     visar_calibration_file="",
@@ -65,9 +63,9 @@ visar = streak_views(
     channel="daqOutput" if replay else "output",
     replay_run=replay_run if replay else None,
     camera_windows={
-        "KEPLER1": [OffsetWindow(*kepler1_offsets)],
-        "VISAR_1w": [OffsetWindow(*visar_1w_offsets)],
-        "VISAR_2w": [OffsetWindow(*visar_2w_offsets)],
+        "KEPLER1": [offset_window(*kepler1_offsets)],
+        "VISAR_1w": [offset_window(*visar_1w_offsets)],
+        "VISAR_2w": [offset_window(*visar_2w_offsets)],
     },
     sample_source=sample_source,
 )

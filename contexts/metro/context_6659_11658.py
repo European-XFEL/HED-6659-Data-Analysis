@@ -16,8 +16,9 @@ Live processing uses the DAQ run number to keep references inside each run.
 If the workers lack OpenCV, shot frames use pixel coordinates and the camera
 info view reports that calibration was skipped. For calibrated processing,
 run the workers with the analysis environment using --popenrunner PYTHON.
-Set camera_windows to a mapping of camera names to sequences of OffsetWindow
-objects to select a different camera setup or recorded train ID offsets.
+To override the camera setup or recorded train ID offsets, set camera_windows
+to a mapping of camera names to lists of dipole_views.visar.offset_window
+declarations.
 
 VISAR/shotSummary reports every finalized trigger and its camera associations.
 The Metro event that publishes a shot can follow the physical trigger by

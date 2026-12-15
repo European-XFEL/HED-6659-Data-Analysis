@@ -151,12 +151,11 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
     calibration = tmp_path / "calibration.toml"
     calibration.write_text("[global]\n[SOP]\n")
     source = (
-        "from dipole_views.visar import streak_views\n"
+        "from dipole_views.visar import offset_window, streak_views\n"
         "from dipole_views.profiles import ProfileScope\n"
         "from dipole_views.damnit import DamnitPublisher\n"
-        "from dipole_analysis.visar import OffsetWindow\n"
         f"visar = streak_views(11658, {str(calibration)!r}, "
-        "camera_windows={'SOP': (OffsetWindow(0, 0),)}, "
+        "camera_windows={'SOP': (offset_window(0, 0),)}, "
         "profiles=(ProfileScope(1030, crop=False),))\n"
         "DamnitPublisher(visar.cameras)"
     )
