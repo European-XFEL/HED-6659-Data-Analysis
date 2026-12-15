@@ -15,11 +15,12 @@ if not hasattr(damnit_context, "Group"):
     pytest.skip("DAMNIT with Group support is required", allow_module_level=True)
 xmarks = pytest.importorskip("xmarks")
 
-from hed_6659.damnit import dipole as dipole_group
-from hed_6659.damnit import visar as visar_group
-from hed_6659.visar import VISAR_DEVICES, OffsetWindow
-from hed_6659.visar.association import TrainIdMatch
-from hed_6659.visar.profiles import DipoleProfile
+from dipole_groups import dipole as dipole_group
+from dipole_groups import visar as visar_group
+
+from dipole_analysis.visar import VISAR_DEVICES, OffsetWindow
+from dipole_analysis.visar.association import TrainIdMatch
+from dipole_analysis.visar.profiles import DipoleProfile
 
 PROFILE_TIME_NS = np.arange(-500.0, 501.0)
 PROFILE_SIGNAL_V = np.where((PROFILE_TIME_NS >= 0) & (PROFILE_TIME_NS <= 10), 8.0, 1.0)
@@ -153,8 +154,8 @@ def test_visar_context_separates_instances_and_keeps_native_frame_ids(
 
     monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context("""
-from hed_6659.damnit import VISAR
-from hed_6659.visar import OffsetWindow
+from dipole_groups import VISAR
+from dipole_analysis.visar import OffsetWindow
 
 first = VISAR(
     title="KEPLER 1", camera="KEPLER1", calibration_file="KEPLER1.toml",
@@ -275,7 +276,7 @@ def test_visar_context_saves_single_shot_as_dataarray(
 
     monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context(f"""
-from hed_6659.damnit import VISAR
+from dipole_groups import VISAR
 
 camera = VISAR(camera={camera!r}, calibration_file="unused.toml")
 """)
@@ -336,7 +337,7 @@ def test_kepler_context_saves_shared_roi_and_original_axes(monkeypatch, tmp_path
     original = camera.dataset.image.copy(deep=True)
     monkeypatch.setattr(visar_group, "build_visar", lambda *args, **kwargs: camera)
     ctx = _context("""
-from hed_6659.damnit import VISAR
+from dipole_groups import VISAR
 
 camera = VISAR(camera="KEPLER2", calibration_file="unused.toml")
 """)
@@ -382,7 +383,7 @@ def test_visar_context_skips_an_absent_camera(monkeypatch, tmp_path):
 
     monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context("""
-from hed_6659.damnit import VISAR
+from dipole_groups import VISAR
 
 camera = VISAR(camera="SOP", calibration_file="unused.toml")
 """)
@@ -466,8 +467,8 @@ def laser_context(monkeypatch, request):
     monkeypatch.setattr(dipole_group, "DIPOLE", build_laser)
     mode, settings = getattr(request, "param", ("automatic", ""))
     context = _context(f"""
-from hed_6659.damnit import DiPOLE
-from hed_6659.visar import OffsetWindow
+from dipole_groups import DiPOLE
+from dipole_analysis.visar import OffsetWindow
 
 laser = DiPOLE(
     dipole_windows={{"dipole_energy": [OffsetWindow(-1, -1)]}},
@@ -644,7 +645,7 @@ def test_dipole_context_without_triggers_writes_no_laser_data(laser_context, tmp
 def test_dipole_context_rejects_fixed_windows_with_full_profiles():
     with pytest.raises(ValueError, match="Fixed profile windows require crop_profiles"):
         _context("""
-from hed_6659.damnit import DiPOLE
+from dipole_groups import DiPOLE
 
 laser = DiPOLE(crop_profiles=False, profile_515_window_ns=(0, 20))
 """)

@@ -1,7 +1,7 @@
 import numpy as np
 from hexrd.instrument import HEDMInstrument
 
-from hed_6659.xrd.projection import Projection
+from dipole_analysis.xrd.projection import Projection
 
 
 def instrument_file(path, name, size):

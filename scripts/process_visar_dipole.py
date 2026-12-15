@@ -47,8 +47,8 @@ from pathlib import Path
 import matplotlib
 from extra_data import open_run
 
-from hed_6659.visar import VISAR, VISAR_DEVICES, write_visar_h5
-from hed_6659.visar.profile_window import (
+from dipole_analysis.visar import VISAR, VISAR_DEVICES, write_visar_h5
+from dipole_analysis.visar.profile_window import (
     select_profile_waveform,
     validate_profile_time_window,
 )

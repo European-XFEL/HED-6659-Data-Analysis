@@ -5,8 +5,11 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from hed_6659.xrd import export, panel
-from hed_6659.xrd.shock_fraction import estimate_shock_fraction, plot_shock_fraction
+from dipole_analysis.xrd import export, panel
+from dipole_analysis.xrd.shock_fraction import (
+    estimate_shock_fraction,
+    plot_shock_fraction,
+)
 
 
 def test_weighted_asymmetric_fit():

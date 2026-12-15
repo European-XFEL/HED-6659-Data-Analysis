@@ -19,13 +19,13 @@ import metropc.euxfel  # noqa: F401
 from damnit.backend import extract_data
 from damnit.backend.combine import combine
 from damnit.backend.db import DamnitDB
+from dipole_views.damnit import _Writer
+from dipole_views.daq import DAQ_STATE, PROPOSAL_NUMBER, RUN_NUMBER
+from dipole_views.visar import DIPOLE_DELAY, DIPOLE_ENERGY, DIPOLE_TRIGGER, SHUTTER
 
-from hed_6659.metro.damnit import _Writer
-from hed_6659.metro.daq import DAQ_STATE, PROPOSAL_NUMBER, RUN_NUMBER
-from hed_6659.metro.visar import DIPOLE_DELAY, DIPOLE_ENERGY, DIPOLE_TRIGGER, SHUTTER
-from hed_6659.visar.association import TrainIdMatch
-from hed_6659.visar.devices import VISAR_DEVICES
-from hed_6659.visar.metro_stream import FrameEvidence, ShotResult
+from dipole_analysis.visar.association import TrainIdMatch
+from dipole_analysis.visar.devices import VISAR_DEVICES
+from dipole_analysis.visar.metro_stream import FrameEvidence, ShotResult
 
 
 def daq(proposal=9876, run=7, state="ACQUIRING"):
@@ -151,10 +151,10 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
     calibration = tmp_path / "calibration.toml"
     calibration.write_text("[global]\n[SOP]\n")
     source = (
-        "from hed_6659.metro.visar import streak_views\n"
-        "from hed_6659.metro.profiles import ProfileScope\n"
-        "from hed_6659.metro.damnit import DamnitPublisher\n"
-        "from hed_6659.visar import OffsetWindow\n"
+        "from dipole_views.visar import streak_views\n"
+        "from dipole_views.profiles import ProfileScope\n"
+        "from dipole_views.damnit import DamnitPublisher\n"
+        "from dipole_analysis.visar import OffsetWindow\n"
         f"visar = streak_views(11658, {str(calibration)!r}, "
         "camera_windows={'SOP': (OffsetWindow(0, 0),)}, "
         "profiles=(ProfileScope(1030, crop=False),))\n"
@@ -295,7 +295,6 @@ def test_daq_stop_cancels_pending_writes_and_routes_next_proposal(
             assert release.wait(5)
         return eligible
 
-    monkeypatch.setattr(_Writer, "_eligible", wait_before_submit)
     submissions = []
 
     def submit(proposal, run, cells, *, provenance, damnit_dir):
@@ -305,10 +304,11 @@ def test_daq_stop_cancels_pending_writes_and_routes_next_proposal(
     monkeypatch.setattr(damnit, "submit", submit)
     status = "view#DAMNIT/status"
     send = stages(
-        "from hed_6659.metro.damnit import DamnitPublisher\n"
+        "from dipole_views.damnit import DamnitPublisher\n"
         "@View.Compute_Reduce(name='VISAR/association', hidden=True)\n"
         "def association(): pass\n"
         "DamnitPublisher({})",
+        patch=("dipole_views.damnit._Writer._eligible", wait_before_submit),
         subscriptions=(status,),
         parameters={"DAMNIT/enabled": True},
     )

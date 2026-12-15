@@ -4,8 +4,8 @@ import numpy as np
 import xarray as xr
 from damnit.context import Cell
 
-from ..damnit.dipole import _profile_cell_from_matches, _scalar_cell
-from ..visar import DipoleProfile
+from dipole_analysis.damnit.dipole import profile_cell_from_matches, scalar_cell
+from dipole_analysis.visar import DipoleProfile
 
 _PROFILE_SCOPES = {"DiPOLE/515nm/CH1": 515, "DiPOLE/1030nm/CH1": 1030}
 
@@ -53,7 +53,7 @@ class DipoleDamnitData:
                     coords=coords,
                     attrs={"units": units},
                 )
-                cells[f"dipole_analysis.{name}"] = _scalar_cell(readout)
+                cells[f"dipole_analysis.{name}"] = scalar_cell(readout)
 
         for scope, shot in (profile_shots or {}).items():
             wavelength = _PROFILE_SCOPES.get(scope)
@@ -73,7 +73,7 @@ class DipoleDamnitData:
                 )
             profiles = self.profiles.setdefault(wavelength, {})
             profiles[shot.trigger_id] = DipoleProfile(match, waveform)
-            cell = _profile_cell_from_matches(
+            cell = profile_cell_from_matches(
                 [profiles[tid] for tid in sorted(profiles)], wavelength, 1
             )
             if cell is not None:

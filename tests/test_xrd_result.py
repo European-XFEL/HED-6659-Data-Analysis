@@ -8,8 +8,8 @@ from PIL import Image
 from pyFAI.detectors import Detector
 from pyFAI.integrator.azimuthal import AzimuthalIntegrator
 
-from hed_6659.xrd import XRDProcessor, write_xrd_result
-from hed_6659.xrd.export import plot_cake
+from dipole_analysis.xrd import XRDProcessor, write_xrd_result
+from dipole_analysis.xrd.export import plot_cake
 
 
 def processor_for(monkeypatch):
@@ -22,9 +22,9 @@ def processor_for(monkeypatch):
         panel.frame.return_value = pixels + i
         panel.status.return_value = "available"
         panels[name] = panel
-    monkeypatch.setattr("hed_6659.xrd.varex.VAREX", lambda run, name: panels[name])
-    monkeypatch.setattr("hed_6659.xrd.varex.sample_name", lambda run, tid: "Cu")
-    monkeypatch.setattr("hed_6659.xrd.varex.shot_trains", lambda run: [(8, "shot")])
+    monkeypatch.setattr("dipole_analysis.xrd.varex.VAREX", lambda run, name: panels[name])
+    monkeypatch.setattr("dipole_analysis.xrd.varex.sample_name", lambda run, tid: "Cu")
+    monkeypatch.setattr("dipole_analysis.xrd.varex.shot_trains", lambda run: [(8, "shot")])
     projection = Mock()
     projection.project.return_value = np.array(
         [[np.nan, 0, 0], [1, 2, np.nan], [3, 4, 5]], dtype="float64"

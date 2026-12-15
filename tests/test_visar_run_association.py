@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
-from hed_6659.visar import OffsetWindow, associate_run
-from hed_6659.visar.association import TrainIdMatch
+from dipole_analysis.visar import OffsetWindow, associate_run
+from dipole_analysis.visar.association import TrainIdMatch
 
 TRIGGER_SOURCE = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE"
 CAMERA_KEY = "HED_SYDOR_TEST/CAM/KEPLER_2:daqOutput", "data.image.pixels"

@@ -2,12 +2,12 @@
 requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
 
-#[tool.setuptools]
-#packages = ["hed_6659"]
+[tool.setuptools.dynamic]
+version = {attr = "dipole_analysis.__version__"}
 
 [project]
-name = "hed_6659"
-description = "Data Analysis for experiment 6659"
+name = "dipole_analysis"
+description = "DiPOLE laser, streak camera and diffraction analysis at HED"
 requires-python = ">=3.10"
 dynamic = ["version"]
 readme = "README.md"

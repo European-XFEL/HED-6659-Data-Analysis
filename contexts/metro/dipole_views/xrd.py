@@ -13,7 +13,8 @@ import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from ..varex_sources import VAREX_SOURCES
+from dipole_analysis.varex_sources import VAREX_SOURCES
+
 from .daq import ACQUISITION, RUN_NUMBER
 from .visar import (
     DIPOLE_TRIGGER,
@@ -208,7 +209,7 @@ class VAREX(ViewGroup):
 
     @cached_property
     def stream(self):
-        from ..xrd.stream import XRDStream
+        from dipole_analysis.xrd.stream import XRDStream
 
         return XRDStream(self.calibration_file, proposal=self.proposal)
 
@@ -242,7 +243,10 @@ class VAREX(ViewGroup):
                 ):
                     return None
                 self.last_replay_sequence = sequence_id
-                if self.stream.last_train_id is not None and tid < self.stream.last_train_id:
+                if (
+                    self.stream.last_train_id is not None
+                    and tid < self.stream.last_train_id
+                ):
                     self.stream.reset()
         run = self.replay_run if self.replay_run is not None else run_number
         daq_snapshot = (daq or {}).get("DAQ/acquisition")

@@ -10,7 +10,7 @@ import pyFAI
 import numpy as np
 
 from extra_data import open_run
-from hed_6659.visar import DIPOLE
+from dipole_analysis.visar import DIPOLE
 
 
 log = logging.getLogger(__name__)

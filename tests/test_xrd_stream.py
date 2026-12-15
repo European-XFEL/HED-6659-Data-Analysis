@@ -3,8 +3,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from hed_6659.xrd.stream import XRDStream
-from hed_6659.xrd.varex import XRDGeometry
+from dipole_analysis.xrd.stream import XRDStream
+from dipole_analysis.xrd.varex import XRDGeometry
 
 
 @pytest.fixture

@@ -6,14 +6,8 @@ import pytest
 
 pytest.importorskip("metropc.frontend")
 import metropc.euxfel  # noqa: F401
-from metropc.frontend import Context
-from metropc.stage import ReduceContext
-from pyFAI.detectors import Detector
-from pyFAI.integrator.azimuthal import AzimuthalIntegrator
-
-from hed_6659.metro.damnit import _Writer
-from hed_6659.metro.daq import DAQ_STATE, PROPOSAL_NUMBER
-from hed_6659.metro.visar import (
+from dipole_views.daq import DAQ_STATE, PROPOSAL_NUMBER
+from dipole_views.visar import (
     DIPOLE_ENERGY,
     DIPOLE_TRIGGER,
     FEL_TRAINS,
@@ -21,11 +15,16 @@ from hed_6659.metro.visar import (
     RUN_NUMBER,
     SHUTTER,
 )
-from hed_6659.visar.devices import VISAR_DEVICES
-from hed_6659.xrd.varex import XRDGeometry
+from metropc.frontend import Context
+from metropc.stage import ReduceContext
+from pyFAI.detectors import Detector
+from pyFAI.integrator.azimuthal import AzimuthalIntegrator
+
+from dipole_analysis.visar.devices import VISAR_DEVICES
+from dipole_analysis.xrd.varex import XRDGeometry
 from tests.conftest import CONTEXT
 
-HED_CONTEXT = CONTEXT.with_name("metro_context_hed.py")
+HED_CONTEXT = CONTEXT.with_name("context.py")
 CAMERAS = ("KEPLER1", "VISAR_1w", "VISAR_2w")
 MASTER_PPU = "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU.sequenceStart"
 PREFIX = "view#VAREX/"
@@ -107,7 +106,7 @@ def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
 def test_replay_parameters_select_instrument_setup_independently_of_proposal():
     source = CONTEXT.read_text().replace(
         "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml",
-        str(CONTEXT.with_name("visar_calibration_values.toml")),
+        str(CONTEXT.parents[2] / "scripts" / "visar_calibration_values.toml"),
     )
     ctx = Context(
         source,
@@ -344,7 +343,6 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
                 submitted.append((self.proposal, self.run, result))
         return f"r{self.run}: submitted"
 
-    monkeypatch.setattr(_Writer, "publish", collect_xrd)
     views = ("runNumber", "trainId", "varex1", "varex2", "intensity")
     subscriptions = [
         PREFIX + f"{role}/{name}" for role in ("preshot", "shot") for name in views
@@ -352,6 +350,7 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     send = stages(
         HED_CONTEXT.read_text(),
         parameters={"varex_calibration_file": "small.toml"},
+        patch=("dipole_views.damnit._Writer.publish", collect_xrd),
         subscriptions=[
             *subscriptions,
             PREFIX + "shockFraction",

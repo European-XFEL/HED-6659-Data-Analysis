@@ -1,8 +1,8 @@
 """DAMNIT context for the HED instruments on proposals 11658 and 6659.
 
-Install this analysis package with `pip install '.[damnit]'` in DAMNIT's
-context Python environment (Python 3.11 or later). Copy this file to
-context.py and set `proposal` below to match the database. Choosing 6659
+Install dipole_analysis with the damnit extra in DAMNIT's context Python
+environment (Python 3.11 or later). Keep dipole_groups/ beside context.py
+and set `proposal` below to match the database. Choosing 6659
 enables two-panel VAREX diffraction analysis and the KEPLER cameras. Its
 calibration TOML supplies both HEXRD geometries and the virtual detector PONI.
 
@@ -52,11 +52,11 @@ trigger-mask group such as the p011658 context's dipole.open.
 
 from pathlib import Path
 
-from hed_6659.damnit import VISAR, DiPOLE
+from dipole_groups import VISAR, DiPOLE
 
 proposal = 11658
 if proposal == 6659:
-    from hed_6659.damnit import VAREX
+    from dipole_groups import VAREX
 
     calibration = Path(
         "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml"

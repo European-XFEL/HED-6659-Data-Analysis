@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Live HED streak-camera, DiPOLE, VISAR breakout and VAREX XRD views.
 
 Set the Metro parameter instrument_setup to 6659 for KEPLER2 and VAREX,
@@ -9,7 +8,7 @@ Karabo sample metadata. These startup settings apply when the context loads.
 The file runner automatically selects the recorded camera channel. Replay
 one run at a time.
 
-    extra-metropc-run scripts/metro_context.py --proposal 11658 390 --raw-only
+    extra-metropc-run context_6659_11658.py --proposal 11658 390 --raw-only
 
 Set the replay_run parameter to record the run number in shot metadata.
 The 6659 setup requires it because the arm-3 recording offset depends on the run.
@@ -56,14 +55,14 @@ allow time for the first HEXRD projection to initialize.
 In replay.yaml, set instrument_setup: 6659, proposal: 6659, and replay_run: 1111
 on separate lines. Launch the file replay with the startup parameters.
 
-    extra-metropc-run scripts/metro_context.py --from-yaml replay.yaml --proposal 6659 1111 \
+    extra-metropc-run context_6659_11658.py --from-yaml replay.yaml --proposal 6659 1111 \
         --raw-only --by-index :200 --loop --rate 1 --pool 2 --readahead 1 --procahead 1 \
         --popenrunner "$PWD/.venv/bin/python"
 
 The Metro 1.5.1 file reader needs a following train to dispatch an exposure.
 
 Set DAMNIT/enabled in Metro to publish results using the variable names in
-examples/damnit_context.py. Workers need the project's damnit extra installed.
+the DAMNIT template. Workers need the project's damnit extra installed.
 The live RunManager must report ACQUIRING and valid proposal and run numbers.
 Metro uses these IDs and the proposal's usr/Shared/amore directory by default.
 Set DAMNIT/directory to override it with a directory for the same proposal.
@@ -74,18 +73,11 @@ data.
 # Metro injects its context decorator into this script.
 # ruff: noqa: F821
 
-import sys
 from pathlib import Path
 
-# The frontend can load the view definitions directly from this checkout.
-source_dir = str(Path(ctx.path).expanduser().resolve().parent.parent / "src")
-sys.path.insert(0, source_dir)
-try:
-    from hed_6659.metro.damnit import DamnitPublisher
-    from hed_6659.metro.profiles import ProfileScope
-    from hed_6659.metro.visar import streak_views, trigger_views
-finally:
-    sys.path.remove(source_dir)
+from dipole_views.damnit import DamnitPublisher
+from dipole_views.profiles import ProfileScope
+from dipole_views.visar import streak_views, trigger_views
 
 parameters(
     instrument_setup=11658,
@@ -108,7 +100,8 @@ calibration = {
 if replay and instrument_setup == 6659 and recorded_run is None:
     raise ValueError("Set replay_run to the recorded run number for the 6659 setup")
 
-calibration_path = calibration_file or calibration[instrument_setup]
+context_dir = Path(ctx.path).expanduser().resolve().parent
+calibration_path = context_dir / (calibration_file or calibration[instrument_setup])
 profiles = (
     (ProfileScope(515, crop=False), ProfileScope(1030))
     if instrument_setup == 11658
@@ -125,7 +118,7 @@ visar = streak_views(
     profiles=profiles,
 )
 if instrument_setup == 6659:
-    from hed_6659.metro.xrd import VAREX
+    from dipole_views.xrd import VAREX
 
     VAREX(
         calibration_path,

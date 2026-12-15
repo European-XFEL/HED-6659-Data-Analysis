@@ -9,6 +9,7 @@ displays. The default is 4 along each axis. Set it to 1 for full resolution
 on the next exposure. Analysis and DAMNIT always use the full panels.
 
 Set the following Metro parameters at startup and reload after changes.
+Relative TOML paths start in this context's directory.
 
 * visar_calibration_file accepts a TOML with [global], [KEPLER1],
   [VISAR_1w] and [VISAR_2w]. Leave it empty for pixel coordinates.
@@ -23,25 +24,20 @@ For file replay, set proposal and replay_run in a Metro startup YAML file
 to match the single recorded run. Replay uses recorded channels and never
 publishes to DAMNIT.
 
-    extra-metropc-run scripts/metro_context_hed.py --from-yaml replay.yaml \
+    extra-metropc-run context.py --from-yaml replay.yaml \
         --proposal PROPOSAL RUN --raw-only
 """
 
 # Metro injects ctx, parameters and the declared parameter names.
 # ruff: noqa: F821
 
-import sys
 from pathlib import Path
 
-source_dir = str(Path(ctx.path).expanduser().resolve().parent.parent / "src")
-sys.path.insert(0, source_dir)
-try:
-    from hed_6659.metro.damnit import DamnitPublisher
-    from hed_6659.metro.visar import streak_views, trigger_views
-    from hed_6659.metro.xrd import PANEL1_DA, PANEL2_DA, VAREX
-    from hed_6659.visar import OffsetWindow
-finally:
-    sys.path.remove(source_dir)
+from dipole_views.damnit import DamnitPublisher
+from dipole_views.visar import streak_views, trigger_views
+from dipole_views.xrd import PANEL1_DA, PANEL2_DA, VAREX
+
+from dipole_analysis.visar import OffsetWindow
 
 parameters(
     visar_calibration_file="",
@@ -60,9 +56,12 @@ if replay:
     if replay_run <= 0:
         raise ValueError("Set replay_run to the recorded run number for VAREX replay")
 
+context_dir = Path(ctx.path).expanduser().resolve().parent
 visar = streak_views(
     proposal=None,
-    calibration_file=visar_calibration_file or None,
+    calibration_file=context_dir / visar_calibration_file
+    if visar_calibration_file
+    else None,
     channel="daqOutput" if replay else "output",
     replay_run=replay_run if replay else None,
     camera_windows={
@@ -73,7 +72,7 @@ visar = streak_views(
     sample_source=sample_source,
 )
 VAREX(
-    varex_calibration_file or None,
+    context_dir / varex_calibration_file if varex_calibration_file else None,
     replay_run=replay_run if replay else None,
     proposal=proposal if replay else 0,
     sample_source=sample_source,

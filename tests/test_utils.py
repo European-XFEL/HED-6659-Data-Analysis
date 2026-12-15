@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from extra_data import DataCollection
 
-from hed_6659.utils import ppu_trigger, sample_name
+from dipole_analysis.utils import ppu_trigger, sample_name
 
 SAMPLE_POSITION_LIST = "HED_PLAYGROUND/MDL/SamplePositionList_2"
 SAMPLE_MOVER = "COMP_HED_IA2_DLC/MDL/DlcSampleMover"

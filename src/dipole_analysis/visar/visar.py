@@ -1211,7 +1211,7 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
     Call `camera.analyze()` to use the complete result in a notebook or pass
     it to a writer, for example::
 
-        from hed_6659.visar import VISAR, write_visar_h5
+        from dipole_analysis.visar import VISAR, write_visar_h5
 
         # On proposal 11658, use usr/Shared/metro/visar_calibration_values_new.toml.
         camera = VISAR(run, "VISAR_2w", config_file)

@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from hed_6659.visar import DIPOLE
-from hed_6659.visar.scope import scope_layout
+from dipole_analysis.visar import DIPOLE
+from dipole_analysis.visar.scope import scope_layout
 from scripts.inspect_dipole_scope import inspect_run
 
 POINTS = 8

@@ -7,8 +7,11 @@ import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from ..visar import OffsetWindow
-from ..visar.profile_window import select_profile_waveform, validate_profile_time_window
+from dipole_analysis.visar import OffsetWindow
+from dipole_analysis.visar.profile_window import (
+    select_profile_waveform,
+    validate_profile_time_window,
+)
 
 
 class ProfileScope(ViewGroup):

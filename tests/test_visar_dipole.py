@@ -6,7 +6,7 @@ import pytest
 import xarray as xr
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
-from hed_6659.visar import DIPOLE, VISAR, OffsetWindow, visar
+from dipole_analysis.visar import DIPOLE, VISAR, OffsetWindow, visar
 
 TRIGGER_SOURCE = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE"
 TRIGGER_KEY = (TRIGGER_SOURCE, "sequenceStart")

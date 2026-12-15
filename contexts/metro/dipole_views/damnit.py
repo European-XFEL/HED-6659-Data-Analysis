@@ -50,7 +50,7 @@ class _Writer:
         import damnit.context  # noqa: F401
 
         if kind == "xrd":
-            from ..damnit.xrd import VAREXCells
+            from .damnit_xrd import VAREXCells
 
             return self._adapter(VAREXCells).update(*value)
         if kind == "dipole":

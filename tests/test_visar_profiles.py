@@ -4,8 +4,13 @@ import pytest
 import xarray as xr
 from extra_data import DataCollection
 
-from hed_6659.visar import DIPOLE, DipoleProfile, OffsetWindow, read_dipole_profiles
-from hed_6659.visar.association import TrainIdMatch
+from dipole_analysis.visar import (
+    DIPOLE,
+    DipoleProfile,
+    OffsetWindow,
+    read_dipole_profiles,
+)
+from dipole_analysis.visar.association import TrainIdMatch
 
 TIMER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE"
 SIGNAL = np.array([-0.25, 1.5, 0.125], dtype=np.float32)

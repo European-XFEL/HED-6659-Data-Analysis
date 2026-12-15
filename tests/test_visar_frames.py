@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from hed_6659.visar import VISAR, OffsetWindow, visar
-from hed_6659.visar.association import TrainIdMatch
+from dipole_analysis.visar import VISAR, OffsetWindow, visar
+from dipole_analysis.visar.association import TrainIdMatch
 
 
 def recorded_frames(frames):

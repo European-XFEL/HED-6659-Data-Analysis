@@ -11,14 +11,16 @@ damnit_context = pytest.importorskip("damnit.context")
 if not hasattr(damnit_context, "Group"):
     pytest.skip("DAMNIT with Group support is required", allow_module_level=True)
 
-from hed_6659.damnit import xrd
-from hed_6659.xrd.result import PanelFrame, XRDResult
+from dipole_groups import xrd
+from dipole_views.damnit_xrd import VAREXCells
+
+from dipole_analysis.xrd.result import PanelFrame, XRDResult
 
 
 @pytest.fixture
 def context():
     ctx = damnit_context.ContextFile.from_str(
-        "from hed_6659.damnit import VAREX\n"
+        "from dipole_groups import VAREX\n"
         "detector = VAREX(calibration_file='geometry.toml')"
     )
     ctx.check()
@@ -339,7 +341,7 @@ def test_metro_varex_cells_match_offline_columns(context, monkeypatch):
     computed, _ = _execute(context, monkeypatch, preshot, shot)
     assert not computed.errors
 
-    stream = xrd.VAREXCells()
+    stream = VAREXCells()
     pairing = xrd.PreshotFit()
     updates = {}
     for measurement in (preshot, shot):
@@ -370,7 +372,7 @@ def test_metro_varex_cells_match_offline_columns(context, monkeypatch):
 
 
 def test_metro_partial_preshot_replaces_unavailable_images():
-    stream = xrd.VAREXCells()
+    stream = VAREXCells()
     stream.update(_measurement(100, "preshot", 1.0), None)
     updates = stream.update(_measurement(105, "preshot", None), None)
     assert set(updates) == {

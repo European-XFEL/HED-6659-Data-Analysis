@@ -6,17 +6,19 @@ from uuid import uuid4
 
 import pytest
 
-CONTEXT = Path(__file__).resolve().parents[1] / "scripts" / "metro_context.py"
+CONTEXT = (
+    Path(__file__).resolve().parents[1] / "contexts" / "metro" / "context_6659_11658.py"
+)
 
 
 @pytest.fixture
-def stages():
+def stages(monkeypatch):
     import zmq
     from metropc.stage import PoolContext, ReduceContext, StageZmqContext
 
     with ExitStack() as exits:
 
-        def start(source, *, subscriptions, features=(), parameters=None):
+        def start(source, *, subscriptions, features=(), parameters=None, patch=None):
             address = f"inproc://test-metro-{uuid4()}"
             reduce_address, output_address = address + "-reduce", address + "-output"
 
@@ -39,6 +41,9 @@ def stages():
                     parameters=parameters,
                     sr=runner,
                 )
+                # Metro reloads local modules when it constructs each stage.
+                if patch is not None:
+                    monkeypatch.setattr(*patch)
                 internal["internal#context"] = ctx
                 return ctx
 

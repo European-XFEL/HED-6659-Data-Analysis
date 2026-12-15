@@ -39,7 +39,11 @@ def lineout_preview(curves):
                     name=f"unscaled {label}" if is_unscaled else label,
                     line={
                         "color": "#777777" if is_unscaled else color,
-                        "dash": "dot" if is_unscaled else "solid" if is_shot else "dash",
+                        "dash": "dot"
+                        if is_unscaled
+                        else "solid"
+                        if is_shot
+                        else "dash",
                     },
                     visible="legendonly" if is_unscaled else is_intensity,
                 )

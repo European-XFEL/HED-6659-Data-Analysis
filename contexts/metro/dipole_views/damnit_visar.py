@@ -4,15 +4,8 @@ import numpy as np
 import xarray as xr
 from damnit.context import Cell
 
-from ..damnit.visar import (
-    _crop_kepler_frames,
-    _frame_image,
-    _multi_shot_cell,
-    _quantity_cell,
-    _shot_cell,
-    _shot_image,
-)
-from ..visar.devices import KEPLER_CAMERAS
+from dipole_analysis.damnit import visar as visar_cells
+from dipole_analysis.visar.devices import KEPLER_CAMERAS
 
 CAMERA_COLUMNS = {
     "KEPLER1": "kepler1",
@@ -63,7 +56,7 @@ def _frame_dataset(camera, payload, kind):
         coords=coords,
     )
     if camera in KEPLER_CAMERAS:
-        cropped = _crop_kepler_frames(data)
+        cropped = visar_cells.crop_kepler_frames(data)
         # A cropped view otherwise retains the full acquisition while this run
         # accumulates later shots.
         return (
@@ -123,7 +116,7 @@ class _CameraCells:
                 },
                 attrs={"units": unit},
             )
-            cell = _quantity_cell(values)
+            cell = visar_cells.quantity_cell(values)
             if cell is not None:
                 # The context stores the sweep duration as a scalar.
                 variables[name] = (
@@ -133,7 +126,7 @@ class _CameraCells:
                 )
         return variables
 
-    def _shot_cells(self):
+    def shot_cells(self):
         shot_ids = sorted(self.shots)
         single = len(shot_ids) == 1
         images = {}
@@ -143,17 +136,17 @@ class _CameraCells:
             frame, shocks = self.shots[tid]
             times[index, : len(shocks)] = shocks
             quantities = _shot_quantities(frame.image.attrs, shocks)
-            image = _shot_image(
+            image = visar_cells.shot_image(
                 frame.isel(trainId=0), quantities, separate_axes=not single
             )
             if single:
-                shot_cell = _shot_cell(image, quantities.fel.item())
+                shot_cell = visar_cells.shot_cell(image, quantities.fel.item())
             else:
                 if index == 0:
                     first_fel = quantities.fel.item()
                 images[f"shot_{tid}"] = image
         if not single:
-            shot_cell = _multi_shot_cell(images, first_fel)
+            shot_cell = visar_cells.multishot_cell(images, first_fel)
         cells = {"shot": shot_cell}
         first_shocks = times[:, 0] if max_shocks else np.empty(0)
         confirmed = first_shocks[np.isfinite(first_shocks)]
@@ -173,7 +166,7 @@ class _CameraCells:
     def update_shot(self, payload, shocks):
         data = _frame_dataset(self.camera, payload, "shot")
         self.shots[data.trainId.item()] = (data, shocks)
-        return {**self._shot_cells(), **self._quantities()}
+        return {**self.shot_cells(), **self._quantities()}
 
     def update_reference(self, payload):
         tid = payload[0].attrs["recorded_train_id"]
@@ -183,7 +176,9 @@ class _CameraCells:
         frame = self.reference.isel(trainId=0)
         steps = tuple((size + 511) // 512 for size in frame.image.shape)
         return {
-            "reference": Cell(self.reference, preview=_frame_image(frame, steps=steps)),
+            "reference": Cell(
+                self.reference, preview=visar_cells.frame_image(frame, steps=steps)
+            ),
             **self._quantities(),
         }
 

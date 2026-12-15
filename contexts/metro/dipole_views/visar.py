@@ -11,10 +11,12 @@ import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from ..visar import OffsetWindow
-from ..visar.axes import _time_polynomial, space_axis_um, time_axis_ns
-from ..visar.devices import KEPLER_CAMERAS, VISAR_DEVICES
+from dipole_analysis.visar import OffsetWindow
+from dipole_analysis.visar.axes import _time_polynomial, space_axis_um, time_axis_ns
+from dipole_analysis.visar.devices import KEPLER_CAMERAS, VISAR_DEVICES
+
 from .daq import ACQUISITION, RUN_NUMBER
+from .shot_summary import render_shot, render_varex
 
 DIPOLE_TRIGGER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"
 FEL_TRIGGER = "HED_XTD6_PPU/MDL/PPU_TRIGGER.trainTrigger.sequenceStart"
@@ -49,7 +51,7 @@ def _shutter_open(is_open, bits):
 
 @lru_cache(maxsize=8)
 def _dewarp(map_path, shape):
-    from ..visar.image import build_dewarp_maps
+    from dipole_analysis.visar.image import build_dewarp_maps
 
     return build_dewarp_maps(np.loadtxt(map_path, delimiter=","), shape)
 
@@ -149,7 +151,10 @@ class StreakCamera(ViewGroup):
         )
 
     def _correct(self, image, sweep):
-        from ..visar.image import correct_binned_image, correct_kepler_image
+        from dipole_analysis.visar.image import (
+            correct_binned_image,
+            correct_kepler_image,
+        )
 
         if self.camera not in KEPLER_CAMERAS:
             return correct_binned_image(image)
@@ -223,7 +228,7 @@ class StreakCamera(ViewGroup):
         cols = np.arange(image.shape[1]) if time is None else time
         pixels = image.values
         if self.camera in KEPLER_CAMERAS and attrs["corrected"]:
-            from ..visar.image import _nonzero_slices
+            from dipole_analysis.visar.image import _nonzero_slices
 
             # Crop only the display, keeping the full grid for shock detection.
             y, x = _nonzero_slices(pixels)
@@ -398,7 +403,7 @@ class VISARShotViews(ViewGroup):
         )
 
     def _on_unclaimed(self, camera, train_id, evidence):
-        from ..visar.shock import ShockReference
+        from dipole_analysis.visar.shock import ShockReference
 
         frame = evidence.payload
         if frame.attrs["shutter_open"] is True:
@@ -421,7 +426,7 @@ class VISARShotViews(ViewGroup):
             self.new_references[camera] = frame
 
     def _analyze(self, camera, evidence, timing):
-        from ..visar.metro_stream import FrameEvidence
+        from dipole_analysis.visar.metro_stream import FrameEvidence
 
         frame = evidence.payload
         tid = frame.attrs["recorded_train_id"]
@@ -457,14 +462,17 @@ class VISARShotViews(ViewGroup):
         rate: BUNCH_RATE = None,
         sample: "{sample_source}" = None,
     ):
-        from hed_6659.visar.metro_stream import FrameEvidence, ShotStream
+        from dipole_analysis.visar.metro_stream import FrameEvidence, ShotStream
 
         tid = int(tid)
         if self.replay_run is not None:
             run_id = self.replay_run
         if self.replay and sequence_id is not None:
             # The file runner advances sequence IDs even when train IDs wrap.
-            if self.last_sequence_id is not None and sequence_id <= self.last_sequence_id:
+            if (
+                self.last_sequence_id is not None
+                and sequence_id <= self.last_sequence_id
+            ):
                 return None
             self.last_sequence_id = sequence_id
         if run_id is None:
@@ -571,8 +579,12 @@ class VISARShotViews(ViewGroup):
         profile_shots = {}
         for scope, stream in self.profile_streams.items():
             waveform = (waveforms or {}).get(f"{scope}/waveform")
-            captures = {} if waveform is None else {scope: FrameEvidence(payload=waveform)}
-            matches = stream.advance(tid, trigger_id=trigger_id, frames=captures, run_id=run_id)
+            captures = (
+                {} if waveform is None else {scope: FrameEvidence(payload=waveform)}
+            )
+            matches = stream.advance(
+                tid, trigger_id=trigger_id, frames=captures, run_id=run_id
+            )
             if matches:
                 profile_shots[scope] = matches[-1]
         if shots or profile_shots or self.new_references or self.shutter_frames:
@@ -624,8 +636,6 @@ class VISARShotViews(ViewGroup):
         result: "VISAR/association" = None,
         xrd: "view#[by-name]VAREX/shotInfo*" = None,
     ):
-        from hed_6659.metro.shot_summary import render_shot, render_varex
-
         updated = bool(result and result["shots"])
         if updated:
             shot = result["shots"][-1]
@@ -647,7 +657,9 @@ class VISARShotViews(ViewGroup):
             updated |= info["train_id"] == visible_id
         if self.summary is not None and updated:
             self.varex_summary = {
-                tid: data for tid, data in self.varex_summary.items() if tid >= visible_id
+                tid: data
+                for tid, data in self.varex_summary.items()
+                if tid >= visible_id
             }
             info = self.varex_summary.get(visible_id)
             html = self.summary[1]

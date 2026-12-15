@@ -60,7 +60,7 @@ def associate_run(
 
     .. code-block:: python
 
-        from hed_6659.visar import OffsetWindow, associate_run
+        from dipole_analysis.visar import OffsetWindow, associate_run
 
         results = associate_run(run, {
             "VISAR_1w": [

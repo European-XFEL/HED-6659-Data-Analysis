@@ -3,7 +3,11 @@ from dataclasses import FrozenInstanceError
 import numpy as np
 import pytest
 
-from hed_6659.visar.association import OffsetWindow, TrainIdMatch, match_train_ids
+from dipole_analysis.visar.association import (
+    OffsetWindow,
+    TrainIdMatch,
+    match_train_ids,
+)
 
 
 def test_offset_changes_and_trigger_order():
