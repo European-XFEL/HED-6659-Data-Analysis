@@ -370,15 +370,9 @@ class DIPOLE(SaveFriend):
 
 
 class CalibrationData:
-    def __init__(self, visar, file_path=None):
+    def __init__(self, visar, config=None):
         self.visar = visar
-
-        if file_path is not None:
-            config = toml.load(file_path)
-            self.config = config['global']
-            self.config.update(config[self.visar.name])
-        else:
-            self.config = {}
+        self.config = {} if config is None else config["global"] | config[visar.name]
 
     def __getitem__(self, key):
         return self.config[key]
@@ -479,7 +473,7 @@ class _StreakCamera(SaveFriend):
         self.ctrl = sel[self.visar["ctrl"]]
 
         self.dipole = DIPOLE(self, run, dipole_windows=cameras.dipole_windows)
-        self.cal = CalibrationData(self, cameras.config_file)
+        self.cal = CalibrationData(self, cameras.calibration)
 
         self.dataset = xr.Dataset(
             coords=self.coords,
@@ -1143,6 +1137,10 @@ class _VISARRun:
             self.camera_windows[name] = _ordered_windows(windows)
         self.cameras = {}
 
+    @cached_property
+    def calibration(self):
+        return toml.load(self.config_file) if self.config_file is not None else None
+
     def camera(self, name):
         if name not in VISAR_DEVICES:
             raise ValueError(f'name must be one of {", ".join(VISAR_DEVICES)}')
@@ -1162,7 +1160,9 @@ class _VISARRun:
         """Pool camera evidence for each laser trigger before clustering."""
         candidates = {}
         for name in self.recorded_camera_names():
-            if name == "SOP":
+            if name == "SOP" or (
+                self.calibration is not None and name not in self.calibration
+            ):
                 continue
             try:
                 for trigger, times in self.camera(name)._shock_candidates():
@@ -1206,7 +1206,9 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
     """Create a VISAR object based on the specified device name.
 
     For VISAR cameras, shocks() combines phase and amplitude crossings from
-    all available cameras for the same laser shot. Its first time is breakout.
+    all recorded VISAR cameras for the same laser shot. With a calibration
+    file, only cameras with their own section contribute. The first confirmed
+    time is breakout.
 
     Call `camera.analyze()` to use the complete result in a notebook or pass
     it to a writer, for example::

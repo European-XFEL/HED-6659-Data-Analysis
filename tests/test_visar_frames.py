@@ -350,6 +350,30 @@ def test_batch_selects_cameras_and_reports_partial_exports(monkeypatch, tmp_path
     ) == (selected, ())
 
 
+def test_shocks_skip_recorded_cameras_without_calibration(
+    make_camera, tmp_path, monkeypatch, caplog
+):
+    names = ("KEPLER1", "KEPLER2", "VISAR_1w")
+    run = make_camera([80, 103], [100]).run
+    for name in names[1:]:
+        run.update(make_camera([80, 103, 121], [100], name=name).run)
+    run.instrument_sources = {visar.VISAR_DEVICES[n]["detector"][0] for n in names}
+    config = tmp_path / "calibration.toml"
+    config.write_text("[global]\ndx = 2\n[KEPLER1]\ndx = 1\n[VISAR_1w]\n")
+
+    def candidates(camera):
+        yield 100, [9.0 if camera.name == "KEPLER1" else 9.1]
+
+    monkeypatch.setattr(visar._VISAR, "_shock_candidates", candidates)
+    camera = VISAR(run, "KEPLER1", config)
+    np.testing.assert_allclose(camera.shocks().sel(trainId=103), [9.05])
+    assert "KEPLER2" not in caplog.text
+    assert camera.cal.dx == 1
+    assert camera._cameras.camera("VISAR_1w").cal.dx == 2
+    with pytest.raises(KeyError, match="KEPLER2"):
+        VISAR(run, "KEPLER2", config)
+
+
 def test_cameras_pool_evidence_by_trigger_and_keep_their_own_frame_ids():
     names = ["KEPLER1", "VISAR_1w"]
     run = SimpleNamespace(

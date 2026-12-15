@@ -41,6 +41,11 @@ Relative paths start in the database directory. The sibling
 dependencies and processing for each group. DAMNIT supplies `damnit_ctx`
 when it runs the context.
 
+Each VISAR group selects one camera for its output. Shock detection pools
+evidence for the same laser trigger from all recorded KEPLER and VISAR
+cameras with a section in that group's calibration TOML. A camera can
+contribute even if it has no group of its own.
+
 ### Metro
 
 You can move or copy the whole [Metro directory](contexts/metro) to any path
