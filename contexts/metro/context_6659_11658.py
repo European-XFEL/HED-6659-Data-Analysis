@@ -65,10 +65,9 @@ The Metro 1.5.1 file reader needs a following train to dispatch an exposure.
 Set DAMNIT/enabled in Metro to publish results using the variable names in
 the DAMNIT template. Workers need the project's damnit extra installed.
 The live RunManager must report ACQUIRING and valid proposal and run numbers.
-Metro uses these IDs and the proposal's usr/Shared/amore directory by default.
-Set DAMNIT/directory to override it with a directory for the same proposal.
-DAMNIT/status shows the destination and write results. File replay only displays
-data.
+Metro uses these IDs to publish to the proposal's usr/Shared/amore database.
+Check DAMNIT/status for the active run and submission results. File replay
+never publishes to DAMNIT.
 """
 
 # Metro injects its context decorator into this script.

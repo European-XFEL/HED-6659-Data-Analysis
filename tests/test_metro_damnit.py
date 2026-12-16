@@ -36,8 +36,29 @@ def daq(proposal=9876, run=7, state="ACQUIRING"):
     }
 
 
-def test_publisher_waits_for_a_usable_profile(tmp_path):
-    writer = _Writer(9876, 7, tmp_path)
+@pytest.fixture
+def proposal_db(tmp_path, monkeypatch):
+    monkeypatch.setenv("XFEL_DATA_ROOT", str(tmp_path))
+
+    def create(proposal):
+        directory = tmp_path / "HED/202601" / f"p{proposal:06d}" / "usr/Shared/amore"
+        directory.mkdir(parents=True)
+        with DamnitDB.from_dir(directory, create=True) as db:
+            db.metameta["proposal"] = proposal
+        return directory
+
+    return create
+
+
+def test_publisher_rejects_mismatched_proposal_database(proposal_db):
+    with DamnitDB.from_dir(proposal_db(9876)) as db:
+        db.metameta["proposal"] = 9877
+    with pytest.raises(ValueError, match="is not a p009876 database"):
+        _Writer(9876, 7)._eligible({"dipole_analysis.energy": 40.0})
+
+
+def test_publisher_waits_for_a_usable_profile():
+    writer = _Writer(9876, 7)
     scope = "DiPOLE/515nm/CH1"
     missing = TrainIdMatch(100, (), "missing")
     shot = ShotResult(100, 7, {scope: missing}, {}, np.empty(0), None)
@@ -58,15 +79,14 @@ def test_publisher_waits_for_a_usable_profile(tmp_path):
 
 
 @pytest.mark.parametrize("with_fel", [True, False])
-def test_publisher_shows_first_shot_thumbnail(tmp_path, monkeypatch, with_fel):
+def test_publisher_shows_first_shot_thumbnail(proposal_db, monkeypatch, with_fel):
     proposal, run = 9876, 7
-    with DamnitDB.from_dir(tmp_path, create=True) as db:
-        db.metameta["proposal"] = proposal
+    proposal_db(proposal)
     fragments = []
     monkeypatch.setattr(
         extract_data, "notify_new_file", lambda *args: fragments.append(Path(args[-1]))
     )
-    writer = _Writer(proposal, run, tmp_path)
+    writer = _Writer(proposal, run)
     pixels = np.arange(64, dtype=np.uint16).reshape(8, 8)
     time_axis = np.arange(8.0) ** 2
     name = "visar_2w.shot"
@@ -120,13 +140,11 @@ def test_publisher_shows_first_shot_thumbnail(tmp_path, monkeypatch, with_fel):
 
 
 def test_publisher_submits_context_cells_and_allows_later_processing(
-    stages, tmp_path, monkeypatch
+    stages, tmp_path, monkeypatch, proposal_db
 ):
-    database = tmp_path / "amore"
-    database.mkdir()
     proposal = 9876
-    with DamnitDB.from_dir(database, create=True) as db:
-        db.metameta["proposal"] = proposal
+    database = proposal_db(proposal)
+    with DamnitDB.from_dir(database) as db:
         assert not db.variable_names()
 
     notifications = []
@@ -160,11 +178,7 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
         "DamnitPublisher(visar.cameras)"
     )
     status = "view#DAMNIT/status"
-    send = stages(
-        source,
-        subscriptions=(status,),
-        parameters={"DAMNIT/directory": str(database)},
-    )
+    send = stages(source, subscriptions=(status,))
     device = VISAR_DEVICES["SOP"]
     stream, key = device["detector"]
     pixels = np.arange(64, dtype=np.uint16).reshape(8, 8)
@@ -257,9 +271,8 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
         7,
         {"dipole_analysis.energy": 36.0},
         provenance="context.py",
-        damnit_dir=database,
     )
-    writer = _Writer(proposal, 7, database)
+    writer = _Writer(proposal, 7)
     output = writer.publish(
         [("dipole", {"trigger_id": 110, "energy": 38.0, "delay": 2.0})],
         Event(),
@@ -271,17 +284,14 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
     assert writer._eligible(expected) == {"legacy_energy": 40.0}
 
 
-def test_daq_stop_cancels_pending_writes_and_routes_next_proposal(
-    stages, tmp_path, monkeypatch
+@pytest.mark.parametrize("proposal, run", [(9877, 7), (9876, 8), (9876, 7)])
+def test_daq_stop_cancels_pending_writes_and_routes_next_acquisition(
+    stages, monkeypatch, proposal_db, proposal, run
 ):
-    from damnit import api
-
-    for proposal in (9876, 9877):
-        directory = tmp_path / str(proposal) / "usr/Shared/amore"
-        directory.mkdir(parents=True)
-        with DamnitDB.from_dir(directory, create=True) as db:
-            db.metameta["proposal"] = proposal
-    monkeypatch.setattr(api, "find_proposal", lambda proposal: tmp_path / str(proposal))
+    directory = proposal_db(9876)
+    if proposal != 9876:
+        directory = proposal_db(proposal)
+    next_daq = daq(proposal, run)
 
     entered = Event()
     release = Event()
@@ -289,7 +299,7 @@ def test_daq_stop_cancels_pending_writes_and_routes_next_proposal(
 
     def wait_before_submit(self, cells):
         eligible = check(self, cells)
-        if self.proposal == 9876:
+        if not entered.is_set():
             entered.set()
             assert release.wait(5)
         return eligible
@@ -326,17 +336,17 @@ def test_daq_stop_cancels_pending_writes_and_routes_next_proposal(
         shot(91, 5, daq())
         assert "Waiting" in shot(92, 6, daq(state="MONITORING"))[status]
         assert shot(89, 7, daq()) == {}
-        assert "p009877 r0007" in shot(93, 8, daq(proposal=9877))[status]
+        assert f"p{proposal:06d} r{run:04d}" in shot(93, 8, next_daq)[status]
     finally:
         release.set()
 
     deadline = monotonic() + 8
     for seq in range(9, 1000):
-        output = send(0, 100 + seq, seq, daq(proposal=9877))
+        output = send(0, 100 + seq, seq, next_daq)
         if "submitted 3 DAMNIT columns" in output.get(status, ""):
             break
         assert monotonic() < deadline, output
         sleep(0.01)
     else:
         pytest.fail("The new acquisition did not submit")
-    assert submissions == [(9877, 7, [93], tmp_path / "9877/usr/Shared/amore")]
+    assert submissions == [(proposal, run, [93], directory)]

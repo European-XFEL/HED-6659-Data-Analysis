@@ -15,10 +15,11 @@ for publishing from Metro. Use the facility's Metro environment for `metropc`.
 python -m pip install '.[damnit]'
 ```
 
-Set `DAMNIT_DIR` to the database directory containing `runs.sqlite` and
-`METRO_DIR` to the Metro working directory. For a fresh setup, copy the
-files from the checkout root. If either directory already has a context,
-merge the relevant imports and declarations with the existing file.
+For the copy commands below, set `DAMNIT_DIR` to the proposal's
+`usr/Shared/amore` directory containing `runs.sqlite` and `METRO_DIR` to the
+Metro working directory. Metro discovers the live database independently.
+If either directory already has a context, merge the relevant imports and
+declarations with the existing file.
 
 ```sh
 cp -r contexts/damnit/{context.py,dipole_groups} "$DAMNIT_DIR/"
@@ -68,7 +69,13 @@ For the earlier 6659 or 11658 configurations, pass
 `extra-metropc-run`. Set
 `instrument_setup` and `calibration_file` for the recorded setup.
 
-Live publishing is off by default. Before enabling `DAMNIT/enabled`, check
-`DAMNIT/directory` and keep the group instance and variable names in sync
-with the publishers in `dipole_views/damnit*.py`. For example, Metro writes
-the laser energy to `dipole_analysis.energy`. File replay never submits data.
+Set `DAMNIT/enabled` to true to publish live results. Metro waits for
+`HED_DAQ_DATA/DM/RUN_CONTROL` to report `ACQUIRING` with positive
+`proposalNumber` and `runNumber` values. It finds the proposal's
+`usr/Shared/amore` database, checks its proposal number and submits to the
+DAQ run. Check `DAMNIT/status` for the active run and submission results.
+Publishing is off by default and unavailable in file replay.
+
+Keep the DAMNIT group instance and variable names in sync with the publishers
+in `dipole_views/damnit*.py`. For example, Metro writes the laser energy to
+`dipole_analysis.energy`.

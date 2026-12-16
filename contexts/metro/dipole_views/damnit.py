@@ -9,7 +9,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from functools import cached_property
-from pathlib import Path
 from threading import Event
 from weakref import finalize
 
@@ -25,17 +24,14 @@ log = logging.getLogger(__name__)
 class _Writer:
     """Assemble and submit cells in order on one background worker."""
 
-    def __init__(self, proposal, run, directory):
+    def __init__(self, proposal, run):
         self.proposal = proposal
         self.run = run
-        self.directory = directory
         self.adapters = {}
         self.pending = {}
 
     @cached_property
     def destination(self):
-        if self.directory is not None:
-            return Path(self.directory).resolve()
         from damnit.api import find_proposal
 
         return find_proposal(self.proposal) / "usr/Shared/amore"
@@ -141,7 +137,6 @@ class DamnitPublisher(ViewGroup):
     """Follow the DAQ in Reduce and write through a serial worker."""
 
     enabled: Parameter = False
-    directory: Parameter = ""
 
     def __init__(self, cameras):
         self.cameras = cameras
@@ -187,6 +182,8 @@ class DamnitPublisher(ViewGroup):
         previous = self.acquisition[:2] if self.acquisition is not None else None
         if identity != previous:
             self._cancel_submissions()
+            # Discard pending cells and accumulated shots even if the same run resumes.
+            self.writer = None
             self.acquisition = (*identity, int(tid)) if identity is not None else None
         # A wrapper distinguishes an idle train from an out-of-order train.
         return (self.acquisition,)
@@ -212,14 +209,6 @@ class DamnitPublisher(ViewGroup):
         if acquisition is None:
             return "Waiting for DAQ acquisition with a valid proposal and run number"
         proposal, run, first_train = acquisition
-        directory = self.directory or None
-        if self.writer is not None and (
-            self.writer.proposal,
-            self.writer.run,
-            self.writer.directory,
-        ) != (proposal, run, directory):
-            self._cancel_submissions()
-            self.writer = None
 
         changes = []
         if trigger == tid:
@@ -256,7 +245,7 @@ class DamnitPublisher(ViewGroup):
 
         if changes:
             if self.writer is None:
-                self.writer = _Writer(proposal, run, directory)
+                self.writer = _Writer(proposal, run)
             if self.worker is None:
                 self.worker = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="damnit"

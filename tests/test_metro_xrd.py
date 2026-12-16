@@ -57,6 +57,7 @@ def test_hed_context_uses_live_instruments_without_a_proposal():
         "VAREX/shockFraction",
     } <= ctx.views.keys()
     assert not ctx.parameters["DAMNIT/enabled"]
+    assert "DAMNIT/directory" not in ctx.parameters
     assert ctx.parameters["VAREX/downsample"] == 4
 
 
@@ -66,7 +67,18 @@ def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
     send = stages(
         HED_CONTEXT.read_text(),
         features=("replay",),
-        parameters={"proposal": 9876, "replay_run": 7, "sample_source": sample},
+        parameters={
+            "proposal": 9876,
+            "replay_run": 7,
+            "sample_source": sample,
+            # The synthetic images use native pixels and no detector calibration.
+            "visar_calibration_file": "",
+            "varex_calibration_file": "",
+            # The last camera frame arrives two trains after the trigger.
+            "kepler1_offsets": [1, 1],
+            "visar_1w_offsets": [0, 2],
+            "visar_2w_offsets": [0, 1],
+        },
         subscriptions=(
             *shots,
             PREFIX + "shot/varex1",
