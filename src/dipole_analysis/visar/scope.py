@@ -10,17 +10,17 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 
 SCOPE = "HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST"
 OUTPUT = f"{SCOPE}:output"
-PROFILE_SCOPE = "HED_DIPOLE/SCOPE/PROFILES_1030"
-CH5_SIGNAL = (f"{PROFILE_SCOPE}:ch5.output", "data.signal")
+PROFILE_SCOPE = "HED_DIPOLE/SCOPE/PROFILES_515"
+CH2_SIGNAL = (f"{PROFILE_SCOPE}:ch2.output", "data.signal")
 CH1_CORRECTED = (OUTPUT, "ch1.corrected")
 
 
 def power_scope_key(run):
-    """Choose by run creation year. For undated runs use CH5 if recorded."""
+    """Choose by run creation year. For undated runs use CH2 if recorded."""
     date = run.run_metadata().get("creationDate")
     if date:
-        return CH5_SIGNAL if int(date[:4]) >= 2026 else CH1_CORRECTED
-    return CH5_SIGNAL if CH5_SIGNAL[0] in run.instrument_sources else CH1_CORRECTED
+        return CH2_SIGNAL if int(date[:4]) >= 2026 else CH1_CORRECTED
+    return CH2_SIGNAL if CH2_SIGNAL[0] in run.instrument_sources else CH1_CORRECTED
 
 
 def scope_layout(ch4, points, trigger_level):
@@ -331,7 +331,7 @@ def _decode_scope(run, key, additional_channels, validate_markers):
 
 
 class _ProfileAcquisitions:
-    """CH5 stores one complete, already corrected signal per acquisition."""
+    """CH2 stores one complete, already corrected signal per acquisition."""
 
     def __init__(self, key):
         self._key = key
@@ -341,7 +341,7 @@ class _ProfileAcquisitions:
     def read(self, tag):
         stored_tag, samples = self._key.train_from_id(tag)
         if stored_tag != tag or samples.ndim != 1:
-            raise ValueError(f"Expected one CH5 signal at train {tag}")
+            raise ValueError(f"Expected one CH2 signal at train {tag}")
         return samples, tag, 0
 
 
@@ -357,7 +357,7 @@ def read_scope(run):
     except (SourceNameError, PropertyNameError):
         return None
     try:
-        if source_key == CH5_SIGNAL:
+        if source_key == CH2_SIGNAL:
             scope = _ProfileAcquisitions(key)
             device = PROFILE_SCOPE
         else:
