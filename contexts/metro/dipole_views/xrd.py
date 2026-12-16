@@ -27,8 +27,8 @@ from .visar import (
 
 MASTER_PPU = "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU.sequenceStart"
 SAMPLE = "COMP_HED_IA2_DLC/MDL/DlcSampleMover.sampleName"
-PANEL1_DA = "HED_DAQ_DATA/DA/10:output"
-PANEL2_DA = "HED_DAQ_DATA/DA/3:output"
+PANEL1_DA = "HED_DAQ_DATA/VAREX/1:output"
+PANEL2_DA = "HED_DAQ_DATA/VAREX/2:output"
 _Q = "q [Å⁻¹]"
 _AZIMUTH = "Azimuth [°]"
 _PIXELS = ("Row [px]", "Column [px]")
