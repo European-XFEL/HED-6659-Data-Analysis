@@ -175,10 +175,10 @@ def dual_scope_trace(monkeypatch):
     run.values[PROFILE_SCOPE, "samplerate"] = [10e9]
     signal = np.zeros((3, 16))
     signal[:, 5:8] = [1, 3, 2]
-    run.values[CH2, "data.signal"] = signal
-    run.values[CH2, "data.corrected"] = np.zeros_like(signal)
+    run.values[CH2, "data.corrected"] = signal
+    run.values[CH2, "data.signal"] = np.zeros_like(signal)
 
-    def trace(date, proposal=9316, **kwargs):
+    def trace(date, proposal=12345, **kwargs):
         run.run_metadata = lambda: {"creationDate": date, "proposalNumber": proposal}
         laser = DIPOLE(None, run, **kwargs)
         energy = xr.DataArray([20, 12], dims="trainId", coords=laser.dataset.coords)
@@ -195,17 +195,22 @@ def test_before_2026_keeps_ch1_even_with_ch2_present(dual_scope_trace):
 
 
 @pytest.mark.parametrize("date", ["20260101T000000Z", "20270101T000000Z", None])
-def test_modern_or_undated_run_uses_ch2_signal_and_sample_rate(dual_scope_trace, date):
+def test_modern_or_undated_run_uses_corrected_ch2_and_sample_rate(
+    dual_scope_trace, date
+):
     power = dual_scope_trace(date)
     np.testing.assert_allclose(power["time [ns]"], [0, 0.1, 0.2])
     np.testing.assert_allclose(power.attrs["durations"], [0.3, np.nan])
     np.testing.assert_allclose(power[0], np.array([1, 3, 2]) * 20 / 6 / 0.3e-9)
 
 
-def test_p11658_ch2_offset_and_override(dual_scope_trace):
-    default = dual_scope_trace("20261206T030609Z", 11658)
+@pytest.mark.parametrize("proposal", [9316, 11658])
+def test_ch2_offset_and_override(dual_scope_trace, proposal):
+    default = dual_scope_trace("20261206T030609Z", proposal)
     exact = dual_scope_trace(
-        "20261206T030609Z", 11658, dipole_windows={"dipole_trace": [OffsetWindow(0, 0)]}
+        "20261206T030609Z",
+        proposal,
+        dipole_windows={"dipole_trace": [OffsetWindow(0, 0)]},
     )
     (shot,) = json.loads(default.attrs["train_id_association"])["waveforms"]
     assert (shot["trigger_id"], shot["acquisition_tag"]) == (111, 121)

@@ -13,7 +13,7 @@ import numpy as np
 import xarray as xr
 from metropc.context import View, ViewGroup
 
-from .daq import ACQUISITION, RUN_NUMBER
+from .daq import ACQUISITION, PROPOSAL_NUMBER, RUN_NUMBER
 from .devices import VAREX_SOURCES
 from .visar import (
     DIPOLE_TRIGGER,
@@ -33,6 +33,13 @@ _Q = "q [Å⁻¹]"
 _AZIMUTH = "Azimuth [°]"
 _PIXELS = ("Row [px]", "Column [px]")
 log = logging.getLogger(__name__)
+
+
+def _varex_shutter_open(is_open, bits):
+    # The live switch can stay at 34 while the recorded shutter reports closed.
+    if is_open in (True, False):
+        return bool(is_open)
+    return _shutter_open(None, bits)
 
 
 def _attrs(result):
@@ -171,7 +178,7 @@ class _ExposureViews(ViewGroup):
 class VAREX(ViewGroup):
     """Publish run-local VAREX exposures in Metro's ordered reduce stage.
 
-    Live frames arrive from the two configured DA routes. The
+    Live frames arrive via the configured DA routes or directly from the cameras. The
     reducer snapshots each exposure and publishes completed integrations on
     subsequent trains. With replay_run set, results are delivered on the
     recorded exposure's own event.
@@ -186,22 +193,31 @@ class VAREX(ViewGroup):
         replay_run=None,
         proposal=6659,
         sample_source=SAMPLE,
+        direct=False,
         panel1_da=PANEL1_DA,
         panel2_da=PANEL2_DA,
     ):
         self.replay_run = replay_run
         self.proposal = proposal
         self.last_replay_sequence = None
+        self.preshot_status = "No preshot observed"
         self.calibration_file = calibration_file
         self.worker = None
         self.pending = deque()
-        panel1 = VAREX_SOURCES["VAREX1"] + "[data.image.pixels]"
-        panel2 = VAREX_SOURCES["VAREX2"] + "[data.image.pixels]"
-        if replay_run is None:
-            panel1 += f"@{panel1_da}"
-            panel2 += f"@{panel2_da}"
+
+        def panel_path(name, da):
+            source = VAREX_SOURCES[name]
+            if replay_run is not None:
+                return f"{source}[data.image.pixels]"
+            if direct:
+                return f"{source.rsplit(':', 1)[0]}:output[data.image.pixels]"
+            return f"{source}[data.image.pixels]@{da}"
+
         super().__init__(
-            prefix="VAREX/", panel1=panel1, panel2=panel2, sample_source=sample_source
+            prefix="VAREX/",
+            panel1=panel_path("VAREX1", panel1_da),
+            panel2=panel_path("VAREX2", panel2_da),
+            sample_source=sample_source,
         )
         _ExposureViews("preshot", self)
         _ExposureViews("shot", self)
@@ -220,6 +236,7 @@ class VAREX(ViewGroup):
         sequence_id: "internal#sequence_id" = None,
         panel1: "{panel1}" = None,
         panel2: "{panel2}" = None,
+        proposal_number: PROPOSAL_NUMBER = None,
         run_number: RUN_NUMBER = None,
         daq: ACQUISITION = None,
         dipole_start: DIPOLE_TRIGGER = None,
@@ -247,24 +264,53 @@ class VAREX(ViewGroup):
                     and tid < self.stream.last_train_id
                 ):
                     self.stream.reset()
+                    self.preshot_status = "No preshot observed"
         run = self.replay_run if self.replay_run is not None else run_number
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
         acquisition = daq_snapshot[0] if daq_snapshot else None
-        if acquisition is not None and tid == acquisition[2]:
-            self.stream.reset()
+        previous = self.stream.last_train_id
+        # The PPU also fires on DiPOLE shots and multi-train sequences.
+        # Only substitute a single FEL start on its exact live train.
+        ppu_candidate = (
+            self.replay_run is None
+            and ppu_count == 1
+            and ppu_start is not None
+            and dipole_start is not None
+            and dipole_start != ppu_start
+            and (fel_start is None or fel_start < ppu_start)
+        )
+        use_ppu = ppu_candidate and ppu_start == tid and acquisition is not None
         exposure = self.stream.capture(
             run,
             int(tid),
-            proposal=acquisition[0] if acquisition is not None else self.proposal,
+            proposal=self.proposal if self.replay_run is not None else proposal_number,
+            new_acquisition=acquisition is not None and tid == acquisition[2],
             panel1=panel1,
             panel2=panel2,
             dipole_start=dipole_start,
-            fel_start=fel_start,
+            fel_start=ppu_start if use_ppu else fel_start,
             ppu_start=ppu_start,
             ppu_count=ppu_count,
-            shutter_open=_shutter_open(shutter, shutter_bits),
+            shutter_open=_varex_shutter_open(shutter, shutter_bits),
             sample="-" if sample is None else _text(sample),
         )
+        if exposure is not None and exposure.kind == "preshot":
+            source = "PPU fallback" if use_ppu else "master timer"
+            self.preshot_status = f"Run {run} captured preshot {tid} ({source})"
+        elif exposure is None and (previous is None or previous < tid):
+            expected = ppu_start if ppu_candidate else fel_start
+            if expected == tid and dipole_start != tid:
+                reason = "no run number" if not run else "DAQ not acquiring"
+                self.preshot_status = f"Skipped preshot {tid} ({reason})"
+            elif (
+                previous is not None
+                and expected is not None
+                and previous < expected < tid
+            ):
+                self.preshot_status = (
+                    f"Missed preshot {expected} (train gap {previous} to {tid})"
+                )
+
         if self.replay_run is not None:
             if exposure is not None:
                 return self.stream.analyze(exposure)
@@ -288,6 +334,54 @@ class VAREX(ViewGroup):
             except Exception as exc:
                 log.exception("VAREX analysis failed for run %s, train %s", run, tid)
                 return f"Run {run}, train {tid}: {exc}"
+
+    @View.Scalar_Reduce(name="VAREX/triggerStatus", skip_empty=False)
+    def trigger_status(
+        self,
+        tid: "internal#train_id",
+        _event: "VAREX/event" = None,
+        run: RUN_NUMBER = None,
+        master: MASTER_PPU = None,
+        ppu: FEL_TRIGGER = None,
+        count: FEL_TRAINS = None,
+        dipole: DIPOLE_TRIGGER = None,
+    ):
+        if self.replay_run is not None:
+            run = self.replay_run
+        return (
+            f"Run {run} · train {tid} · DiPOLE {dipole}<br>"
+            f"Master PPU {master} · PPU {ppu} · train count {count}<br>"
+            f"{self.preshot_status}"
+        )
+
+    @View.Scalar_Reduce(name="VAREX/darkStatus", skip_empty=False)
+    def dark_status(
+        self,
+        tid: "internal#train_id",
+        _event: "VAREX/event" = None,
+        panel1: "{panel1}" = None,
+        panel2: "{panel2}" = None,
+        shutter: SHUTTER = None,
+        shutter_bits: SHUTTER_BITS = None,
+    ):
+        """Report incoming frames and the last dark update, even between shots."""
+        # The optional event dependency puts this after capture on every train.
+        opened = _varex_shutter_open(shutter, shutter_bits)
+        state = {True: "open", False: "closed", None: "unknown"}[opened]
+        rows = [
+            f"Train {tid} · shutter {state} (isOpened={shutter}, switch={shutter_bits})"
+        ]
+        for name, frame in (("VAREX1", panel1), ("VAREX2", panel2)):
+            ids = self.stream.darks[name].ids
+            last = f"last dark {ids[-1]}" if ids else "no dark"
+            if frame is None or not np.size(frame):
+                incoming = "missing frame"
+            elif np.ndim(frame) != 2:
+                incoming = "invalid frame"
+            else:
+                incoming = "frame received"
+            rows.append(f"{name} {incoming}, {last}")
+        return "<br>".join(rows)
 
     @View.Compute_Reduce(name="VAREX/analysis", hidden=True)
     def measurement(event: "VAREX/event"):

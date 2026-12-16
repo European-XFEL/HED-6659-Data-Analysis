@@ -1,8 +1,10 @@
-"""Ordered, run-local darks and fitted references for the VAREX stream."""
+"""Running panel darks and run-local fitted references for the VAREX stream."""
 
+from collections import deque
 from dataclasses import dataclass
 from functools import cached_property
 
+import cv2
 import numpy as np
 
 from .result import PanelFrame, XRDResult
@@ -11,20 +13,28 @@ from .varex import XRDGeometry
 
 
 class _PanelDark:
-    """Sum the first eligible frames in float64, retaining their physical IDs."""
+    """Keep an exponential pixel average and the most recent contributing IDs."""
 
     def __init__(self):
-        self.ids = []
-        self.total = None
+        self.ids = deque(maxlen=30)
+        self.mean = None
 
-    def add(self, train_id, frame, limit):
-        if len(self.ids) >= limit or np.ndim(frame) != 2 or not np.size(frame):
+    def add(self, train_id, frame, alpha):
+        if frame is None:
             return
-        if self.total is None:
-            self.total = np.zeros(np.shape(frame), dtype=np.float64)
-        if np.shape(frame) == self.total.shape:
-            self.total += frame
-            self.ids.append(train_id)
+        frame = np.asarray(frame)
+        if frame.ndim != 2 or not frame.size:
+            return
+        if self.mean is None or self.mean.shape != frame.shape:
+            self.mean = np.array(frame, dtype=np.float64, order="C", copy=True)
+            self.ids.clear()
+        else:
+            # Keep native VAREX uint16 updates in place. OpenCV only accepts
+            # a subset of integer types as inputs to accumulateWeighted.
+            if frame.dtype != np.uint16:
+                frame = frame.astype(np.float64, copy=False)
+            cv2.accumulateWeighted(frame, self.mean, alpha)
+        self.ids.append(train_id)
 
     def correct(self, frame):
         ids = tuple(self.ids)
@@ -32,13 +42,11 @@ class _PanelDark:
             return PanelFrame(None, ids, "missing_frame")
         if np.ndim(frame) != 2:
             return PanelFrame(None, ids, "invalid_frame")
-        if self.total is None:
+        if self.mean is None:
             return PanelFrame(None, ids, "missing_dark")
-        if np.shape(frame) != self.total.shape:
+        if np.shape(frame) != self.mean.shape:
             return PanelFrame(None, ids, "dark_shape_mismatch")
-        corrected = self.total / len(ids)
-        np.subtract(frame, corrected, out=corrected)
-        return PanelFrame(corrected, ids, "available")
+        return PanelFrame(np.subtract(frame, self.mean), ids, "available")
 
 
 @dataclass(frozen=True, eq=False)
@@ -57,17 +65,17 @@ class CapturedExposure:
 class XRDStream:
     """Capture physical triggers in train order for serial analysis.
 
-    Dark correction for each panel uses at most its first 30 eligible acquisitions
-    already received in this run. An early exposure can therefore have fewer
-    darks than the offline processor, which can read later frames.
+    Each panel's first closed-shutter frame seeds its dark. Later eligible
+    frames contribute dark_alpha of the updated average, even between runs.
+    Shot and preshot pairing remains local to each acquisition.
     """
 
-    def __init__(self, calibration_file, *, n_dark_frames=30, proposal=6659):
-        if n_dark_frames < 1:
-            raise ValueError("n_dark_frames must be positive")
+    def __init__(self, calibration_file, *, dark_alpha=1 / 30, proposal=6659):
+        if not 0 < dark_alpha <= 1:
+            raise ValueError("dark_alpha must be in (0, 1]")
         self.calibration_file = calibration_file
         self.proposal = proposal
-        self.n_dark_frames = n_dark_frames
+        self.dark_alpha = dark_alpha
         self.reset()
 
     @cached_property
@@ -75,13 +83,13 @@ class XRDStream:
         return XRDGeometry.from_config(self.calibration_file)
 
     def reset(self):
-        """Clear run data while retaining the calibrated geometry."""
+        """Start a fresh stream, including darks, e.g. on a replay rewind."""
         self.last_train_id = None
+        self.darks = {name: _PanelDark() for name in ("VAREX1", "VAREX2")}
         self._start_run(None)
 
     def _start_run(self, run_number):
         self.run_number = run_number
-        self.darks = {name: _PanelDark() for name in ("VAREX1", "VAREX2")}
         self.pairing = PreshotFit()
         self._shots = set()
         self._preshots = set()
@@ -93,6 +101,7 @@ class XRDStream:
         train_id,
         *,
         proposal=None,
+        new_acquisition=False,
         panel1=None,
         panel2=None,
         dipole_start=None,
@@ -106,27 +115,33 @@ class XRDStream:
         tid = int(train_id)
         if self.last_train_id is not None and tid <= self.last_train_id:
             return None
+        if proposal and proposal != self.proposal:
+            if self.proposal:
+                self.reset()
+            self.proposal = int(proposal)
         self.last_train_id = tid
-        if run_number is None:
-            return None
-        if int(run_number) <= 0:
-            if self.run_number is not None:
-                self._start_run(None)
-            return None
-        if int(run_number) != self.run_number:
-            self._start_run(int(run_number))
+        if run_number is not None:
+            run_number = int(run_number) if run_number > 0 else None
+            if new_acquisition or run_number != self.run_number:
+                self._start_run(run_number)
 
         # Master timers can announce a trigger before its physical train.
-        for pending, start in ((self._shots, dipole_start), (self._preshots, fel_start)):
+        for pending, start in (
+            (self._shots, dipole_start),
+            (self._preshots, fel_start),
+        ):
             if start is not None and int(start) >= tid:
                 pending.add(int(start))
             pending.difference_update([t for t in pending if t < tid])
 
-        if ppu_start is not None and ppu_count is not None:
+        if ppu_start is not None:
             start = int(ppu_start)
-            end = start + int(ppu_count) - 1
+            # A known PPU trigger still excludes its start if the count is absent.
+            end = start + int(ppu_count if ppu_count is not None else 1) - 1
             if end >= tid:
-                self._ppu_sequences[start] = end
+                self._ppu_sequences[start] = max(
+                    end, self._ppu_sequences.get(start, end)
+                )
         self._ppu_sequences = {
             start: end for start, end in self._ppu_sequences.items() if end >= tid
         }
@@ -137,21 +152,19 @@ class XRDStream:
         elif tid in self._preshots:
             kind = "preshot"
         else:
-            gates_known = all(
-                value is not None
-                for value in (shutter_open, dipole_start, fel_start, ppu_start, ppu_count)
-            )
             ppu_exposed = any(start <= tid for start in self._ppu_sequences)
-            if gates_known and not shutter_open and not ppu_exposed:
+            if shutter_open is not None and not shutter_open and not ppu_exposed:
                 for name, frame in frames.items():
-                    self.darks[name].add(tid, frame, self.n_dark_frames)
+                    self.darks[name].add(tid, frame, self.dark_alpha)
             return None
 
+        if run_number is None:
+            return None
         panels = {
             name: self.darks[name].correct(frame) for name, frame in frames.items()
         }
         return CapturedExposure(
-            self.proposal if proposal is None else proposal,
+            self.proposal,
             self.run_number,
             tid,
             kind,
@@ -181,4 +194,3 @@ class XRDStream:
             result = XRDResult(**measurement, poni=None)
         fit = exposure.pairing.update(exposure.train_id, exposure.kind, result.lineout)
         return result, fit
-

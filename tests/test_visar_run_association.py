@@ -136,8 +136,15 @@ def test_dipole_sources_use_their_own_native_tags_and_keep_duplicate_entries():
 
 
 def test_trace_association_uses_ch2_tags_from_2026():
-    signal = ("HED_DIPOLE/SCOPE/PROFILES_515:ch2.output", "data.signal")
-    run = RecordedRun([100], {TRACE_KEY: [100], signal: [101]})
+    source = "HED_DIPOLE/SCOPE/PROFILES_515:ch2.output"
+    run = RecordedRun(
+        [100],
+        {
+            TRACE_KEY: [100],
+            (source, "data.signal"): [100],
+            (source, "data.corrected"): [101],
+        },
+    )
     run.run_metadata = lambda: {"creationDate": "20260101T000000Z"}
 
     assert associate_run(run, {"dipole_trace": [OffsetWindow(0, 1)]}) == {

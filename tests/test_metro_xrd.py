@@ -1,3 +1,4 @@
+from itertools import count
 from threading import Event
 from time import monotonic
 
@@ -14,6 +15,7 @@ from dipole_views.visar import (
     FEL_TRIGGER,
     RUN_NUMBER,
     SHUTTER,
+    SHUTTER_BITS,
 )
 from metropc.frontend import Context
 from metropc.stage import ReduceContext
@@ -29,6 +31,7 @@ CAMERAS = ("KEPLER1", "VISAR_1w", "VISAR_2w")
 MASTER_PPU = "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU.sequenceStart"
 PREFIX = "view#VAREX/"
 PANEL = "karabo#HED_EXP_VAREX/CAM/{}:daqOutput[data.image.pixels]"
+DIRECT_PANEL = "karabo#HED_EXP_VAREX/CAM/{}:output[data.image.pixels]"
 
 
 def test_hed_context_uses_live_instruments_without_a_proposal():
@@ -44,9 +47,11 @@ def test_hed_context_uses_live_instruments_without_a_proposal():
             str(ctx.views[f"{camera}/frame"].args["image"]) == f"karabo#{live}[{key}]"
         )
         assert f"{camera}/breakout" in ctx.views
-    for number, da in ((1, 10), (2, 3)):
+    for number in (1, 2):
         path = ctx.views["VAREX/event"].args[f"panel{number}"]
-        assert str(path) == PANEL.format(number) + f"@HED_DAQ_DATA/DA/{da}:output"
+        assert (
+            str(path) == PANEL.format(number) + f"@HED_DAQ_DATA/VAREX/{number}:output"
+        )
     assert {
         "DAQ/acquisition",
         "DAMNIT/status",
@@ -59,6 +64,31 @@ def test_hed_context_uses_live_instruments_without_a_proposal():
     assert not ctx.parameters["DAMNIT/enabled"]
     assert "DAMNIT/directory" not in ctx.parameters
     assert ctx.parameters["VAREX/downsample"] == 4
+    assert ctx.parameters["varex_direct"] is False
+
+
+@pytest.mark.parametrize("path", [HED_CONTEXT, CONTEXT])
+@pytest.mark.parametrize("replay", [False, True])
+def test_varex_direct_paths_are_live_only(path, replay, tmp_path):
+    params = {"varex_direct": True}
+    if path == CONTEXT:
+        calibration = tmp_path / "synthetic.toml"
+        calibration.write_text("[global]\n[KEPLER1]\n[KEPLER2]\n[SOP]\n[VISAR_1w]\n")
+        params.update(instrument_setup=6659, calibration_file=str(calibration))
+    if replay:
+        params.update(proposal=9316, replay_run=30)
+    ctx = Context(
+        path.read_text(),
+        path=str(path),
+        event_alias="train",
+        features=["replay"] if replay else [],
+        parameters=params,
+    )
+    expected = PANEL if replay else DIRECT_PANEL
+    for view in ("VAREX/event", "VAREX/darkStatus"):
+        for number in (1, 2):
+            source = ctx.views[view].args[f"panel{number}"]
+            assert str(source) == expected.format(number)
 
 
 def test_hed_replay_matches_all_cameras_and_corrects_both_panels(stages):
@@ -155,13 +185,133 @@ def event(
     }
     if live:
         paths[f"karabo#{RUN_NUMBER}"] = run
-    for index, (pixels, da) in enumerate(((panel1, 10), (panel2, 3)), start=1):
+    for index, pixels in enumerate((panel1, panel2), start=1):
         if pixels is not None:
             path = PANEL.format(index)
             if live:
-                path += f"@HED_DAQ_DATA/DA/{da}:output"
+                path += f"@HED_DAQ_DATA/VAREX/{index}:output"
             paths[path] = pixels
     return paths
+
+
+def test_live_dark_status_distinguishes_missing_frames_and_shutter_state(stages):
+    status = PREFIX + "darkStatus"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=(status,),
+    )
+    pixels = np.full((2, 3), 10, dtype=np.uint16)
+
+    def train(tid, bits, **panels):
+        data = event(tid, live=True, run=0, **panels)
+        del data[f"karabo#{SHUTTER}"]
+        data[f"karabo#{SHUTTER_BITS}"] = bits
+        return send(tid % 2, tid, tid - 100, data)[status]
+
+    idle = train(100, 4130)
+    assert "VAREX1 missing frame" in idle
+    assert "VAREX2 missing frame" in idle
+    blocked = train(101, 34, panel1=pixels, panel2=pixels)
+    assert "shutter open" in blocked
+    assert "isOpened=None" in blocked
+    assert "switch=34" in blocked
+    assert blocked.count("no dark") == 2
+    partial = train(102, 4130, panel1=pixels)
+    assert "shutter closed" in partial
+    assert "VAREX1 frame received, last dark 102" in partial
+    assert "VAREX2 missing frame, no dark" in partial
+    both = train(103, 4130, panel1=pixels, panel2=pixels)
+    assert both.count("last dark 103") == 2
+    stopped = train(104, 4130)
+    assert stopped.count("missing frame, last dark 103") == 2
+    unknown = train(105, 0, panel1=pixels, panel2=pixels)
+    assert "shutter unknown" in unknown
+    assert unknown.count("last dark 103") == 2
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_varex_direct_shutter_wins_over_conflicting_switch(stages, direct):
+    status = PREFIX + "darkStatus"
+    shot = PREFIX + "shot/"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={
+            "visar_calibration_file": "",
+            "varex_calibration_file": "",
+            "varex_direct": direct,
+        },
+        subscriptions=(status, shot + "status", shot + "varex1", shot + "varex2"),
+    )
+    start = 2826972830
+
+    def train(seq, opened, bits, value, *, trigger=False):
+        tid = start + seq
+        pixels = np.full((2, 3), value, dtype=np.uint16)
+        if direct:
+            data = event(tid, live=True, shot=trigger)
+            data[DIRECT_PANEL.format(1)] = pixels
+            data[DIRECT_PANEL.format(2)] = pixels + 1
+        else:
+            data = event(tid, live=True, panel1=pixels, panel2=pixels + 1, shot=trigger)
+        data[f"karabo#{SHUTTER}"] = opened
+        data[f"karabo#{SHUTTER_BITS}"] = bits
+        return send(seq % 2, tid, seq, data)
+
+    closed = train(0, False, 34, 10)[status]
+    assert "shutter closed" in closed
+    assert "isOpened=False" in closed and "switch=34" in closed
+    assert closed.count(f"last dark {start}") == 2
+    opened = train(1, True, 4130, 100)[status]
+    assert "shutter open" in opened
+    assert opened.count(f"last dark {start}") == 2
+    out = train(2, True, 34, 50, trigger=True)
+    seq = 3
+    deadline = monotonic() + 3
+    while shot + "status" not in out and monotonic() < deadline:
+        out = train(seq, True, 34, 50)
+        seq += 1
+    for name in ("varex1", "varex2"):
+        image = out[shot + name]
+        np.testing.assert_array_equal(image, [[40]])
+        assert tuple(image.attrs["dark_train_ids"]) == (start,)
+
+
+def test_varex_trigger_status_and_live_ppu_guards(stages):
+    status = PREFIX + "triggerStatus"
+    sequences = count()
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=(status,),
+    )
+
+    def train(tid, *, master=0, ppu=0, count=1, dipole=0, recording=True):
+        controls = event(tid, live=True)
+        controls[f"karabo#{MASTER_PPU}"] = master
+        controls[f"karabo#{FEL_TRIGGER}"] = ppu
+        controls[f"karabo#{FEL_TRAINS}"] = count
+        controls[f"karabo#{PROPOSAL_NUMBER}"] = 9316
+        if recording:
+            controls[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
+        if dipole is None:
+            del controls[f"karabo#{DIPOLE_TRIGGER}"]
+        else:
+            controls[f"karabo#{DIPOLE_TRIGGER}"] = dipole
+        # Metro still assigns consecutive sequence IDs across train gaps.
+        seq = next(sequences)
+        return send(seq % 2, tid, seq, controls)[status]
+
+    assert "No preshot" in train(100, ppu=100, count=2)
+    assert "No preshot" in train(101, ppu=101, dipole=None)
+    assert "No preshot" in train(102, ppu=102, master=103)
+    assert "captured preshot 103 (master timer)" in train(103)
+    assert "DAQ not acquiring" in train(104, ppu=104, recording=False)
+    train(105, master=106, ppu=106)
+    assert "Missed preshot 106 (train gap 105 to 107)" in train(107, master=106)
+    captured = "Run 7 captured preshot 108 (PPU fallback)"
+    assert captured in train(108, master=106, ppu=108)
+    assert captured in train(109, master=106, ppu=109, dipole=109)
 
 
 @pytest.fixture
@@ -240,8 +390,9 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
 
     dark = np.full((3, 4), 20, dtype=np.uint16)
     pattern = 2 * np.arange(1, 13, dtype=np.uint16).reshape(3, 4)
-    send(0, 100, 0, event(100, panel1=dark - 2, panel2=dark + 2))
-    send(1, 101, 1, event(101, panel1=dark + 2, panel2=dark - 2))
+    # A 1/30 update from 19 to 49 gives a dark of 20.
+    send(0, 100, 0, event(100, panel1=dark - 1, panel2=dark))
+    send(1, 101, 1, event(101, panel1=dark + 29, panel2=dark))
     exposures = {}
     for worker, (kind, tid, scale) in enumerate(
         (("preshot", 102, 2), ("shot", 103, 1))
@@ -333,8 +484,9 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
     assert "No fitted preshot" in out["view#info/VISAR"]
 
 
+@pytest.mark.parametrize("master", ["current", "missing", "stale"])
 def test_live_integration_leaves_other_trains_free_and_preserves_runs(
-    stages, small_geometry, monkeypatch
+    stages, small_geometry, monkeypatch, master
 ):
     geometry, _, _ = small_geometry
     started, release = Event(), Event()
@@ -380,12 +532,14 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
             f"karabo#{PROPOSAL_NUMBER}": proposal,
             f"karabo#{DIPOLE_ENERGY}": tid,
         }
-        out = send(
-            tid % 2,
-            tid,
-            tid - 50,
-            {**controls, **event(tid, live=True, run=run, **inputs)},
-        )
+        controls.update(event(tid, live=True, run=run, **inputs))
+        if inputs.get("preshot") or inputs.get("shot"):
+            controls[f"karabo#{FEL_TRIGGER}"] = tid
+        if master == "missing":
+            del controls[f"karabo#{MASTER_PPU}"]
+        elif master == "stale":
+            controls[f"karabo#{MASTER_PPU}"] = 49
+        out = send(tid % 2, tid, tid - 50, controls)
         assert out.pop("view#dipoleEnergy") == tid
         out.pop("view#DAMNIT/status", None)
         return out
@@ -403,9 +557,9 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
             train(54, 7, proposal=9877, panel1=dark + 64, panel2=dark + 64, shot=True)
             == {}
         )
-        # Only VAREX 2 collects a dark in run 9. VAREX 1 must not reuse
-        # its earlier dark when both panels record the shot.
-        assert train(55, 9, proposal=9877, panel2=dark + 5) == {}
+        # A new acquisition in the same proposal keeps both running darks.
+        # Only VAREX 2 receives a new closed-shutter frame.
+        assert train(55, 9, proposal=9877, panel2=dark + 30) == {}
         assert train(56, 9, proposal=9877, panel1=dark, panel2=dark, shot=True) == {}
         send.set_parameters({"DAMNIT/enabled": True})
     finally:
@@ -420,12 +574,12 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
             completed.append(out)
         tid += 1
     assert len(completed) == 4
-    first, paired, next_run, partial = completed
+    first, paired, next_run, carried = completed
     for out, role, run, tag in (
         (first, "preshot", 7, 51),
         (paired, "shot", 7, 52),
         (next_run, "shot", 7, 54),
-        (partial, "shot", 9, 56),
+        (carried, "shot", 9, 56),
     ):
         assert out[PREFIX + role + "/runNumber"] == run
         assert out[PREFIX + role + "/trainId"] == tag
@@ -437,15 +591,13 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
         assert frame.attrs["train_id"] == 54
         assert frame.attrs["proposal"] == 9877
         assert tuple(frame.attrs["dark_train_ids"]) == (53,)
-    assert PREFIX + "shot/varex1" not in partial
-    assert PREFIX + "shot/intensity" not in partial
-    assert PREFIX + "shockFraction" not in partial
-    np.testing.assert_array_equal(partial[PREFIX + "shot/varex2"], [[-5]])
+    assert PREFIX + "shot/intensity" in carried
+    assert PREFIX + "shockFraction" not in carried
+    np.testing.assert_allclose(carried[PREFIX + "shot/varex1"], [[-60]])
+    np.testing.assert_allclose(carried[PREFIX + "shot/varex2"], [[-59]])
     while not submitted and monotonic() < deadline:
         train(tid, 9, proposal=9877)
         tid += 1
     [(proposal, run, result)] = submitted
     assert (proposal, run, result.proposal, result.train_id) == (9877, 9, 9877, 56)
-    np.testing.assert_array_equal(
-        result.panels["VAREX2"].image, np.full(dark.shape, -5)
-    )
+    np.testing.assert_allclose(result.panels["VAREX2"].image, -59)

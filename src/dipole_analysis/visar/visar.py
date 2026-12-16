@@ -172,7 +172,7 @@ class DIPOLE(SaveFriend):
     """Align DiPOLE controls and scope traces with shots or camera frames.
 
     Energy, delay and power traces use the exact physical trigger tag by
-    default, except for the +10 power trace offset on proposal 11658.
+    default, except for the +10 power trace offset on proposals 9316 and 11658.
     For a power trace, `dipole_windows` applies to the logical
     acquisition tag after unpacking. For each control, it applies to the
     recorded control tag.
@@ -344,7 +344,7 @@ class DIPOLE(SaveFriend):
             self._scope = read_scope(self.run) if self._trigger_ids else None
         windows = self._dipole_windows.get("dipole_trace")
         if windows is None:
-            offset = 10 if self.proposal_number == 11658 else 0
+            offset = 10 if self.proposal_number in (9316, 11658) else 0
             windows = (OffsetWindow(offset, offset),)
         return power_traces(
             self._scope, self._trigger_ids, self._shot_frames, windows,
@@ -358,7 +358,7 @@ class DIPOLE(SaveFriend):
     def trace(self, threshold_sigma: float = 3.0, margin: float = 5):
         """Return one power trace per shot row, with time in ns relative to pulse onset.
 
-        Runs from 2026 use PROFILES_515 CH2 data.signal directly. Earlier
+        Runs from 2026 use PROFILES_515 CH2 data.corrected. Earlier
         runs use TEXTRONIX_TEST ch1.corrected. Both use energy2W for scaling.
         A shot is associated with a logical scope acquisition before pulse
         detection. Missing acquisitions, undetected pulses and reference rows
@@ -1248,7 +1248,7 @@ def VISAR(run, name="KEPLER1", config_file=None, *, camera_windows=None, dipole_
             `dipole_energy`, `dipole_delay` and `dipole_trace` (logical scope
             acquisition tags). Each defaults to an exact match
             at the physical trigger ID except for the +10 power trace offset
-            on proposal 11658. The camera's `dipole.energy()` and
+            on proposals 9316 and 11658. The camera's `dipole.energy()` and
             `dipole.delay()` expose those values at its recorded frame IDs.
             Unresolved shot measurements are NaN.
 

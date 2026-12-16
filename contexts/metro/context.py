@@ -11,6 +11,21 @@ VAREX/downsample sets the pixel stride for both shot and preshot panel
 displays. The default is 4 along each axis. Set it to 1 for full resolution
 on the next exposure. Analysis and DAMNIT always use the full panels.
 
+Each panel keeps a running dark across runs in the same proposal, including
+between acquisitions. The first unexposed frame with the DiPOLE shutter
+closed initializes it. Later eligible frames update it with weight 1/30.
+After a restart or reload, allow at least one such frame before the shot.
+The dark count and dark_train_ids describe up to 30 recent updates.
+VAREX/darkStatus shows the shutter readbacks, whether each panel has a
+frame on this train and the last train that updated its dark. VAREX uses
+isOpened first and falls back to the switch if that readback is unavailable.
+
+VAREX/triggerStatus shows both PPU timers, the DiPOLE timer and the last
+preshot decision. During acquisition, if the master PPU timer is missing or
+stale, VAREX accepts a single-train PPU start on the exact train when the
+DiPOLE timer is present and points elsewhere. DiPOLE shots take priority.
+The fallback cannot recover a train missing from the live stream.
+
 Set the following Metro parameters at startup and reload after changes.
 Relative TOML paths start in this context's directory.
 
@@ -19,9 +34,12 @@ Relative TOML paths start in this context's directory.
 * varex_calibration_file accepts a TOML with poni, calibration and projection
   under [VAREX]. Leave it empty for native panels without projection, q
   integration or preshot fitting. Both paths can point to the same TOML.
+* Set varex_direct to true to read both live cameras on :output. The default
+  uses :daqOutput through the varex1_da and varex2_da aggregators. Both modes
+  use DAQ run control. File replay always uses recorded :daqOutput channels.
 * Check the inclusive [min, max] train offsets against the DiPOLE trigger
   using each camera's matchStatus and trainIdOffset. Check sample_source
-  and the live data aggregator routes varex1_da and varex2_da for the setup.
+  for the setup.
 
 For file replay, set proposal and replay_run in a Metro startup YAML file
 to match the single recorded run. Replay uses recorded channels and never
@@ -47,6 +65,7 @@ parameters(
     visar_1w_offsets=[0, 5],
     visar_2w_offsets=[0, 5],
     sample_source="HED_PLAYGROUND/MDL/SamplePositionList_2.actualSampleName",
+    varex_direct=False,
     varex1_da=PANEL1_DA,
     varex2_da=PANEL2_DA,
 )
@@ -77,6 +96,7 @@ VAREX(
     replay_run=replay_run if replay else None,
     proposal=proposal if replay else 0,
     sample_source=sample_source,
+    direct=varex_direct,
     panel1_da=varex1_da,
     panel2_da=varex2_da,
 )

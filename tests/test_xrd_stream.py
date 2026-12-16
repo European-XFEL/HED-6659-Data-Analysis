@@ -22,7 +22,7 @@ def stream(monkeypatch):
 
     geometry = SimpleNamespace(analyze_panels=analyze_panels)
     monkeypatch.setattr(XRDGeometry, "from_config", lambda path: geometry)
-    return XRDStream("test.toml", n_dark_frames=2)
+    return XRDStream("test.toml", dark_alpha=0.5)
 
 
 @pytest.fixture
@@ -58,7 +58,7 @@ def test_dark_gates_and_announced_sequences(train):
     train(95)
     train(96, shutter_open=True)
     train(97, shutter_open=None)
-    train(98, fel_start=None)
+    train(98, ppu_start=98, ppu_count=None)
     train(99, first=24, second=45, fel_start=102)
     train(100, first=1200, second=47)
     train(100, first=2400, second=2400)
@@ -67,10 +67,58 @@ def test_dark_gates_and_announced_sequences(train):
     assert preshot.kind == "preshot"
     assert fit is None
     first, second = preshot.panels.values()
-    assert first.dark_train_ids == (90, 99)
-    assert second.dark_train_ids == (99, 100)
-    np.testing.assert_array_equal(first.image, -12)
-    np.testing.assert_array_equal(second.image, -16)
+    assert first.dark_train_ids == (90, 99, 100, 101)
+    assert second.dark_train_ids == (99, 100, 101)
+    np.testing.assert_array_equal(first.image, 10 - ((22 + 1200) / 2 + 20) / 2)
+    np.testing.assert_array_equal(second.image, 30 - (46 + 255) / 2)
+
+
+def test_dark_updates_between_runs_and_without_timer_readbacks(train):
+    train(1, run=None, first=100, second=None, fel_start=None, ppu_count=None)
+    train(2, run=0, first=80, second=200)
+    train(3, run=0, first=900, second=900, dipole_start=3)
+    train(4, run=0, first=900, second=900, shutter_open=True)
+    shot, _ = train(5, dipole_start=5, shutter_open=True)
+    first, second = shot.panels.values()
+    assert first.dark_train_ids == (1, 2)
+    assert second.dark_train_ids == (2,)
+    np.testing.assert_array_equal(first.image, -70)
+    np.testing.assert_array_equal(second.image, -160)
+
+
+def test_dark_continues_after_thirty_frames_with_bounded_history():
+    stream = XRDStream(None)
+    frame = np.full((2, 3), 100, dtype=np.uint16)
+    for tid in range(1, 31):
+        stream.capture(1, tid, panel1=frame, shutter_open=False)
+    frame.fill(40)
+    stream.capture(1, 31, panel1=frame, shutter_open=False)
+    shot = stream.capture(1, 32, panel1=frame, dipole_start=32)
+    panel = shot.panels["VAREX1"]
+    np.testing.assert_allclose(panel.image, -58)
+    assert panel.dark_train_ids == tuple(range(2, 32))
+    np.testing.assert_array_equal(frame, 40)
+
+
+def test_dark_shape_change_and_reset(stream):
+    a = np.ones((3, 4), dtype=np.uint16)
+    b = a[:2]
+    stream.capture(1, 1, panel1=a, panel2=a, shutter_open=False)
+    stream.capture(1, 2, panel1=b, panel2=a[:0], shutter_open=False)
+    shot = stream.capture(1, 3, panel1=b, panel2=a, dipole_start=3)
+    assert shot.panels["VAREX1"].dark_train_ids == (2,)
+    assert shot.panels["VAREX2"].dark_train_ids == (1,)
+    stream.reset()
+    shot = stream.capture(1, 3, panel1=b, panel2=a, dipole_start=3)
+    assert all(p.status == "missing_dark" for p in shot.panels.values())
+
+
+def test_same_run_restart_keeps_dark_but_clears_preshot(train):
+    train(1)
+    train(2, fel_start=2)
+    shot, fit = train(3, dipole_start=3, new_acquisition=True, shutter_open=True)
+    assert fit is None
+    assert shot.panels["VAREX1"].dark_train_ids == (1,)
 
 
 def test_trigger_priority_missing_preshot_and_run_reset(train):
@@ -96,19 +144,17 @@ def test_trigger_priority_missing_preshot_and_run_reset(train):
     assert fit is None
     train(17, fel_start=17)
     fresh, fit = train(18, run=2, dipole_start=18)
-    assert all(
-        p.status == "missing_dark" and p.dark_train_ids == ()
-        for p in fresh.panels.values()
-    )
+    assert fresh.panels["VAREX1"].dark_train_ids == (10, 12)
+    assert fresh.panels["VAREX2"].dark_train_ids == (12,)
     assert fit is None
     # Late data from the old run must not reset or contaminate the current run.
     train(19, run=2)
     assert train(17, run=1) is None
     newest, _ = train(20, run=2, dipole_start=20)
-    assert newest.panels["VAREX1"].dark_train_ids == (19,)
+    assert newest.panels["VAREX1"].dark_train_ids == (10, 12, 19)
     assert train(21, run=None) is None
     recovered, _ = train(22, run=2, dipole_start=22)
-    assert recovered.panels["VAREX1"].dark_train_ids == (19,)
+    assert recovered.panels["VAREX1"].dark_train_ids == (10, 12, 19, 21)
 
 
 def test_queued_exposures_keep_their_own_darks_and_fit_state(stream, train):
@@ -126,7 +172,8 @@ def test_queued_exposures_keep_their_own_darks_and_fit_state(stream, train):
     np.testing.assert_array_equal(shot.panels["VAREX1"].image, 17)
     assert (fit.preshot_id, fit.shot_id) == (22, 24)
     shot2, fit2 = stream.analyze(other_run)
-    assert shot2.panels["VAREX1"].dark_train_ids == (25,)
+    assert shot2.panels["VAREX1"].dark_train_ids == (21, 23, 25)
+    np.testing.assert_array_equal(shot2.panels["VAREX1"].image, 13.5)
     assert fit2 is None
 
 

@@ -33,6 +33,10 @@ are recorded at trigger +10 (515 nm) and trigger +1 (1030 nm).
 The 515 nm view shows the complete capture for comparison with the scope.
 Use each scope's matchStatus to check its trigger and recorded train IDs.
 
+For the 6659 setup, set varex_direct to true at startup to read both live
+VAREX cameras on :output. The default uses the DAQ aggregators. File replay
+always uses the recorded :daqOutput channels.
+
 On proposal 6659, VAREX/preshot and VAREX/shot show dark-corrected panel
 images, the virtual-detector projection, the q/azimuth cake and the q lineout
 (intensity, count and sigma). VAREX/downsample sets the pixel stride for
@@ -43,9 +47,10 @@ the fitted contribution and signed residual. VAREX/shotVsScaledPreshot
 overlays the shot and fitted preshot lineouts. Live integration runs in the
 background. Use each role's runNumber and trainId to identify its exposure
 when the result arrives. The matching shot's info/VISAR panel shows the
-VAREX detector status and preshot scale. Each detector uses up to 30 earlier
-dark frames in the current run. An early exposure can therefore differ from an offline
-analysis that includes later dark frames. File replay keeps queued reducer
+VAREX detector status and preshot scale. Each panel maintains an exponential
+dark average across runs in a proposal. The first unexposed closed-shutter
+frame initializes it. Later eligible frames have weight 1/30. Replay resets
+the average when train IDs wrap. File replay keeps queued reducer
 outputs when an integration takes longer than Metro's live transfer deadline.
 
 For r1111, the first 200 trains contain both VAREX exposures and all the
@@ -120,8 +125,10 @@ visar = streak_views(
 if instrument_setup == 6659:
     from dipole_views.xrd import VAREX
 
+    parameters(varex_direct=False)
     VAREX(
         calibration_path,
+        direct=varex_direct,
         replay_run=recorded_run,
         proposal=(proposal if replay else 0) or instrument_setup,
     )

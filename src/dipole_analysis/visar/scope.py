@@ -11,7 +11,7 @@ from extra_data.exceptions import PropertyNameError, SourceNameError
 SCOPE = "HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST"
 OUTPUT = f"{SCOPE}:output"
 PROFILE_SCOPE = "HED_DIPOLE/SCOPE/PROFILES_515"
-CH2_SIGNAL = (f"{PROFILE_SCOPE}:ch2.output", "data.signal")
+CH2_CORRECTED = (f"{PROFILE_SCOPE}:ch2.output", "data.corrected")
 CH1_CORRECTED = (OUTPUT, "ch1.corrected")
 
 
@@ -19,8 +19,10 @@ def power_scope_key(run):
     """Choose by run creation year. For undated runs use CH2 if recorded."""
     date = run.run_metadata().get("creationDate")
     if date:
-        return CH2_SIGNAL if int(date[:4]) >= 2026 else CH1_CORRECTED
-    return CH2_SIGNAL if CH2_SIGNAL[0] in run.instrument_sources else CH1_CORRECTED
+        return CH2_CORRECTED if int(date[:4]) >= 2026 else CH1_CORRECTED
+    return (
+        CH2_CORRECTED if CH2_CORRECTED[0] in run.instrument_sources else CH1_CORRECTED
+    )
 
 
 def scope_layout(ch4, points, trigger_level):
@@ -357,7 +359,7 @@ def read_scope(run):
     except (SourceNameError, PropertyNameError):
         return None
     try:
-        if source_key == CH2_SIGNAL:
+        if source_key == CH2_CORRECTED:
             scope = _ProfileAcquisitions(key)
             device = PROFILE_SCOPE
         else:
