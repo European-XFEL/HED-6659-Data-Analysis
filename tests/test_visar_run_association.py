@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
-from hed_6659.visar import OffsetWindow, associate_run
-from hed_6659.visar.association import TrainIdMatch
+from dipole_analysis.visar import OffsetWindow, associate_run
+from dipole_analysis.visar.association import TrainIdMatch
 
 TRIGGER_SOURCE = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE"
 CAMERA_KEY = "HED_SYDOR_TEST/CAM/KEPLER_2:daqOutput", "data.image.pixels"
@@ -21,6 +21,9 @@ class RecordedRun:
         self.control_sources = {TRIGGER_SOURCE} if triggers else set()
         self.train_ids = list(triggers)
         self.observations = observations
+
+    def run_metadata(self):
+        return {"creationDate": "20241128T105717Z"}
 
     def __getitem__(self, key):
         if key == (TRIGGER_SOURCE, "sequenceStart"):
@@ -129,6 +132,23 @@ def test_dipole_sources_use_their_own_native_tags_and_keep_duplicate_entries():
             TrainIdMatch(100, (), "missing"),
             TrainIdMatch(110, (111,), "matched", 111, 1),
         ],
+    }
+
+
+def test_trace_association_uses_ch2_tags_from_2026():
+    source = "HED_DIPOLE/SCOPE/PROFILES_515:ch2.output"
+    run = RecordedRun(
+        [100],
+        {
+            TRACE_KEY: [100],
+            (source, "data.signal"): [100],
+            (source, "data.corrected"): [101],
+        },
+    )
+    run.run_metadata = lambda: {"creationDate": "20260101T000000Z"}
+
+    assert associate_run(run, {"dipole_trace": [OffsetWindow(0, 1)]}) == {
+        "dipole_trace": [TrainIdMatch(100, (101,), "matched", 101, 1)]
     }
 
 

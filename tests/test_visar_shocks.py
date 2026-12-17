@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from hed_6659.visar import ShockReference, group_shocks, shock_candidates
+from dipole_analysis.visar import ShockReference, group_shocks, shock_candidates
 
 
 def fringe_images(phase, amplitude):
@@ -122,7 +122,7 @@ def test_shock_api_imports_without_extra_data():
     script = """
 import sys
 sys.modules["extra_data"] = None
-from hed_6659.visar import ShockReference, group_shocks, shock_candidates
+from dipole_analysis.visar import ShockReference, group_shocks, shock_candidates
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 

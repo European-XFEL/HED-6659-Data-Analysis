@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from hed_6659.visar import select_profile_waveform
+from dipole_analysis.visar import select_profile_waveform
 
 
 @pytest.mark.parametrize("descending", [False, True])

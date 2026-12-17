@@ -34,3 +34,19 @@ def test_xrd_export_receives_calibrations_and_reports_failure(module, tmp_path):
         source="panels.hexrd",
         target="target.hexrd",
     )
+
+
+def test_runner_reports_partial_visar_failure(tmp_path):
+    config = tmp_path / "calib.toml"
+    config.write_text(
+        '[VAREX]\nponi = "detector.poni"\ncalibration = "panels.hexrd"\n'
+        'projection = "target.hexrd"\n'
+    )
+    with patch.object(runner, "ProcessPoolExecutor") as executor:
+        pool = executor.return_value.__enter__.return_value
+        visar, varex = Mock(), Mock()
+        visar.result.return_value = (("KEPLER1",), ("VISAR_1w", "VISAR_2w"))
+        pool.submit.side_effect = [visar, varex]
+        with pytest.raises(RuntimeError, match="VISAR_1w, VISAR_2w"):
+            runner.process(6659, 51, tmp_path, config)
+        varex.result.assert_called_once()

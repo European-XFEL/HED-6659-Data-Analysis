@@ -1,22 +1,26 @@
 import json
+import logging
 from collections import Counter
 from dataclasses import asdict
+from io import BytesIO
 
 import h5py
 import numpy as np
 import pytest
 import xarray as xr
+from PIL import Image
 
 damnit_context = pytest.importorskip("damnit.context")
 if not hasattr(damnit_context, "Group"):
     pytest.skip("DAMNIT with Group support is required", allow_module_level=True)
 xmarks = pytest.importorskip("xmarks")
 
-from hed_6659.damnit import dipole as dipole_group
-from hed_6659.damnit import visar as visar_group
-from hed_6659.visar import VISAR_DEVICES, OffsetWindow
-from hed_6659.visar.association import TrainIdMatch
-from hed_6659.visar.profiles import DipoleProfile
+from dipole_groups import dipole as dipole_group
+from dipole_groups import visar as visar_group
+
+from dipole_analysis.visar import VISAR_DEVICES, OffsetWindow
+from dipole_analysis.visar.association import TrainIdMatch
+from dipole_analysis.visar.profiles import DipoleProfile
 
 PROFILE_TIME_NS = np.arange(-500.0, 501.0)
 PROFILE_SIGNAL_V = np.where((PROFILE_TIME_NS >= 0) & (PROFILE_TIME_NS <= 10), 8.0, 1.0)
@@ -137,7 +141,7 @@ class _Camera:
 
 
 def test_visar_context_separates_instances_and_keeps_native_frame_ids(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, caplog
 ):
     built = Counter()
 
@@ -150,8 +154,8 @@ def test_visar_context_separates_instances_and_keeps_native_frame_ids(
 
     monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context("""
-from hed_6659.damnit import VISAR
-from hed_6659.visar import OffsetWindow
+from dipole_groups import VISAR
+from dipole_analysis.visar import OffsetWindow
 
 first = VISAR(
     title="KEPLER 1", camera="KEPLER1", calibration_file="KEPLER1.toml",
@@ -165,7 +169,6 @@ second = VISAR(
     public = (
         "shot",
         "reference",
-        "selection",
         "sweep_time",
         "sweep_delay",
         "sensitivity",
@@ -178,7 +181,8 @@ second = VISAR(
     assert columns["first.sweep_time"]["title"] == "KEPLER 1/Sweep/time"
     assert columns["first.sweep_delay"]["title"] == "KEPLER 1/Sweep/delay"
 
-    results = ctx.execute(_CameraRun(1, "KEPLER1", "VISAR_1w"), 1, 6659, {})
+    with caplog.at_level(logging.INFO, logger=visar_group.__name__):
+        results = ctx.execute(_CameraRun(1, "KEPLER1", "VISAR_1w"), 1, 6659, {})
     assert not results.errors
     assert built == {(1, "KEPLER1"): 1, (1, "VISAR_1w"): 1}
     shot = _values(results, "first.shot")
@@ -213,7 +217,10 @@ second = VISAR(
     assert _values(results, "first.sweep_time").item() == 20
     np.testing.assert_allclose(_values(results, "first.sweep_delay"), [2.0, 3.0, 4.0])
     assert results.cells["first.sweep_delay"].get_summary() == 3.0
-    selection = json.loads(_values(results, "first.selection"))
+    for camera, data in [("KEPLER1", shot), ("VISAR_1w", second)]:
+        message = f"{camera} frame selection: {data.attrs['frame_selection']}"
+        assert caplog.messages.count(message) == 1
+    selection = json.loads(shot.attrs["frame_selection"])
     assert selection["matches"][1]["trigger_id"] == 110
     assert selection["matches"][1]["status"] == "missing"
     shocks = _values(results, "first.shocks")
@@ -236,6 +243,11 @@ second = VISAR(
         assert _marks(stored.shot_123) == other_marks
     with h5py.File(fragment) as stored:
         assert ".preview/first.shot" not in stored
+        png = stored[".reduced/first.shot"][()].tobytes()
+        with Image.open(BytesIO(png)) as thumbnail:
+            rgb = np.asarray(thumbnail.convert("RGB"))
+        _, columns = np.nonzero(np.all(rgb == (231, 106, 255), axis=-1))
+        assert columns.mean() == pytest.approx(rgb.shape[1] * 2 / 3, abs=1)
         assert stored[".reduced/first.shocks"][()] == 3.5
         assert "first.breakout_time" not in stored
     with xr.open_dataarray(
@@ -264,7 +276,7 @@ def test_visar_context_saves_single_shot_as_dataarray(
 
     monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context(f"""
-from hed_6659.damnit import VISAR
+from dipole_groups import VISAR
 
 camera = VISAR(camera={camera!r}, calibration_file="unused.toml")
 """)
@@ -325,7 +337,7 @@ def test_kepler_context_saves_shared_roi_and_original_axes(monkeypatch, tmp_path
     original = camera.dataset.image.copy(deep=True)
     monkeypatch.setattr(visar_group, "build_visar", lambda *args, **kwargs: camera)
     ctx = _context("""
-from hed_6659.damnit import VISAR
+from dipole_groups import VISAR
 
 camera = VISAR(camera="KEPLER2", calibration_file="unused.toml")
 """)
@@ -371,7 +383,7 @@ def test_visar_context_skips_an_absent_camera(monkeypatch, tmp_path):
 
     monkeypatch.setattr(visar_group, "build_visar", build_camera)
     ctx = _context("""
-from hed_6659.damnit import VISAR
+from dipole_groups import VISAR
 
 camera = VISAR(camera="SOP", calibration_file="unused.toml")
 """)
@@ -455,8 +467,8 @@ def laser_context(monkeypatch, request):
     monkeypatch.setattr(dipole_group, "DIPOLE", build_laser)
     mode, settings = getattr(request, "param", ("automatic", ""))
     context = _context(f"""
-from hed_6659.damnit import DiPOLE
-from hed_6659.visar import OffsetWindow
+from dipole_groups import DiPOLE
+from dipole_analysis.visar import OffsetWindow
 
 laser = DiPOLE(
     dipole_windows={{"dipole_energy": [OffsetWindow(-1, -1)]}},
@@ -508,7 +520,21 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
     ]
     assert _values(results, "laser.power").attrs["units"] == "GW"
 
+    assert _values(results, "laser.profile_1030") is None
     fragment = results.save(tmp_path, 6659, 12)
+    with h5py.File(fragment) as stored:
+        assert "laser.profile_1030" not in stored
+        assert ".reduced/laser.profile_1030" not in stored
+        for name in ("laser.power", "laser.profile_515"):
+            png = stored[f".reduced/{name}"][()].tobytes()
+            with Image.open(BytesIO(png)) as image:
+                pixels = np.asarray(image.convert("RGB"))
+            # Each trace occupies its own row, including a one-sample crop.
+            ink = np.any(pixels != pixels[0, 0], axis=2)
+            top, bottom = np.array_split(ink, 2)
+            assert top.any() and bottom.any()
+            assert not ink[len(ink) // 2].any()
+
     with xr.open_dataset(
         fragment, group="laser.profile_515", engine="h5netcdf"
     ) as profile:
@@ -557,12 +583,6 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
         np.testing.assert_array_equal(
             profile.signal, np.r_[PROFILE_SIGNAL_V[retained], [3.0, 4.0, 7.0][second]]
         )
-    with xr.open_dataset(
-        fragment, group="laser.profile_1030", engine="h5netcdf"
-    ) as missing:
-        assert missing.status.values.tolist() == ["missing"] * 4
-        assert missing.sizes["sample"] == missing.sizes["candidate"] == 0
-        assert missing.sizes["matched_trigger_id"] == 0
     with xr.open_dataarray(
         fragment, group=".preview/laser.profile_515", engine="h5netcdf"
     ) as preview:
@@ -570,6 +590,46 @@ def test_dipole_context_serializes_unequal_native_profiles(laser_context, tmp_pa
         assert preview.attrs["units"] == "V"
         np.testing.assert_array_equal(preview.time, PROFILE_TIME_NS[retained])
         np.testing.assert_array_equal(preview, PROFILE_SIGNAL_V[retained])
+
+
+def test_dipole_single_trace_sparklines(laser_context, monkeypatch, tmp_path):
+    ctx, *_ = laser_context
+    time = [-2.0, 0.0, 5.0]
+    signal = [3.0, 4.0, 7.0]
+    power = xr.DataArray(
+        [[np.nan] * 3, signal, [np.nan] * 3, [np.nan] * 3],
+        coords={"trainId": [100, 120, 140, 160], "time [ns]": time},
+    )
+    monkeypatch.setattr(_Laser, "trace", lambda self: power)
+
+    def profiles(self, *args, **kwargs):
+        return [
+            DipoleProfile(TrainIdMatch(100, (), "missing"), None),
+            _profile(120, 121, time, signal, "ns", "V"),
+            DipoleProfile(TrainIdMatch(140, (), "missing"), None),
+            DipoleProfile(TrainIdMatch(160, (), "missing"), None),
+        ]
+
+    monkeypatch.setattr(_Laser, "profiles", profiles)
+    results = ctx.execute(_LaserRun(100, 120, 140, 160), 12, 6659, {})
+    assert not results.errors
+    with h5py.File(results.save(tmp_path, 6659, 12)) as stored:
+        for name in ("power", "profile_515", "profile_1030"):
+            summary = stored[f".reduced/laser.{name}"]
+            assert summary.attrs["summary_type"] == "trendline"
+            np.testing.assert_array_equal(summary, [time, signal])
+
+
+@pytest.mark.parametrize("samples", [0, 3])
+def test_dipole_skips_uncalibrated_power(laser_context, monkeypatch, samples):
+    ctx, *_ = laser_context
+    power = xr.DataArray(np.full((4, samples), np.nan), dims=("trainId", "time"))
+    monkeypatch.setattr(_Laser, "trace", lambda self: power)
+    results = ctx.execute(_LaserRun(100, 120, 140, 160), 12, 6659, {})
+    assert not results.errors
+    assert _values(results, "laser.power") is None
+    assert results.cells["laser.power"].get_summary() is None
+    assert "laser.triggers" in results.cells
 
 
 def test_dipole_context_without_triggers_writes_no_laser_data(laser_context, tmp_path):
@@ -585,7 +645,79 @@ def test_dipole_context_without_triggers_writes_no_laser_data(laser_context, tmp
 def test_dipole_context_rejects_fixed_windows_with_full_profiles():
     with pytest.raises(ValueError, match="Fixed profile windows require crop_profiles"):
         _context("""
-from hed_6659.damnit import DiPOLE
+from dipole_groups import DiPOLE
 
 laser = DiPOLE(crop_profiles=False, profile_515_window_ns=(0, 20))
 """)
+
+
+def test_online_camera_cells_use_recorded_ids_and_trigger_offsets():
+    from dipole_analysis.damnit.online import camera_cells
+
+    camera = _Camera(_CameraRun(1), "VISAR_1w", 1, single=True)
+    cells = camera_cells(camera)
+    assert set(cells) == {
+        "visar_1w.shot",
+        "visar_1w.reference",
+        "visar_1w.sweep_time",
+        "visar_1w.sweep_delay",
+        "visar_1w.sensitivity",
+        "visar_1w.shocks",
+    }
+    shot = cells["visar_1w.shot"].data
+    assert shot.trainId.item() == 101
+    assert shot.trigger_train_id.item() == 100
+    assert shot.train_id_offset.item() == 1
+    assert {"fel", "breakout"} <= _marks(shot).keys()
+    assert cells["visar_1w.reference"].data.trainId.item() == 90
+    assert cells["visar_1w.shocks"].get_summary() == 3.5
+
+
+def test_online_dipole_cells_do_not_require_camera_or_scope_data(monkeypatch):
+    from dipole_analysis import visar
+    from dipole_analysis.damnit.online import dipole_cells
+
+    def laser(camera, run):
+        assert camera is None
+        return _Laser(run.triggers, [])
+
+    monkeypatch.setattr(visar, "DIPOLE", laser)
+    assert dipole_cells(_LaserRun()) == {}
+    cells = dipole_cells(_LaserRun(100, 120, 140, 160))
+    assert set(cells) == {
+        "dipole_analysis.triggers",
+        "dipole_analysis.energy",
+        "dipole_analysis.delay",
+    }
+    assert cells["dipole_analysis.triggers"].get_summary() == 4
+    assert cells["dipole_analysis.energy"].get_summary() == 10.0
+    assert cells["dipole_analysis.delay"].get_summary() == pytest.approx(8 / 3)
+
+
+def test_online_submission_protects_merged_results(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from dipole_analysis.damnit.online import eligible_cells
+
+    with closing(sqlite3.connect(tmp_path / "runs.sqlite")) as db:
+        db.executescript("""
+            CREATE TABLE metameta(key, value);
+            INSERT INTO metameta VALUES ('proposal', 9316);
+            CREATE TABLE run_variables(proposal, run, name, provenance);
+            INSERT INTO run_variables VALUES
+                (9316, 57, 'a', 'Metro'),
+                (9316, 57, 'b', 'HedRunAnalysis'),
+                (9316, 57, 'c', 'context.py'),
+                (9316, 57, 'd', NULL),
+                (9316, 58, 'e', 'context.py');
+        """)
+    cells = dict.fromkeys("abcde", 1)
+    replace = {"Metro", "HedRunAnalysis"}
+    assert eligible_cells(tmp_path, 9316, 57, cells, replace=replace) == {
+        "a": 1,
+        "b": 1,
+        "e": 1,
+    }
+    with pytest.raises(ValueError, match="p009317"):
+        eligible_cells(tmp_path, 9317, 57, cells, replace=replace)

@@ -4,7 +4,7 @@ import pytest
 from extra_data import DataCollection
 from xarray import DataArray
 
-from hed_6659.xrd import panel
+from dipole_analysis.xrd import panel
 
 
 @pytest.fixture

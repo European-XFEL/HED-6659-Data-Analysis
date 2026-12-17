@@ -1,7 +1,7 @@
 import numpy as np
 
-from hed_6659.visar.association import OffsetWindow, TrainIdMatch
-from hed_6659.visar.metro_stream import FrameEvidence, ShotStream
+from dipole_analysis.visar.association import OffsetWindow, TrainIdMatch
+from dipole_analysis.visar.metro_stream import FrameEvidence, ShotStream
 
 
 def test_stream_pools_crossings_using_physical_train_metadata():

@@ -1,68 +1,80 @@
+import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 import numpy as np
 import pytest
+import xarray as xr
 
 pytest.importorskip("metropc.frontend")
 
 import metropc.euxfel  # noqa: F401
 import toml
-from metropc.frontend import Context
-
-from hed_6659.metro.visar import (
+from dipole_views import devices
+from dipole_views.visar import (
     DIPOLE_DELAY,
     DIPOLE_ENERGY,
     DIPOLE_TRIGGER,
     RUN_NUMBER,
     SHUTTER,
-    StreakCamera,
 )
-from hed_6659.visar.devices import VISAR_DEVICES
+from metropc.frontend import Context
+
+from dipole_analysis.varex_sources import VAREX_SOURCES
+from dipole_analysis.visar.devices import VISAR_DEVICES
+from tests.conftest import CONTEXT
 from tests.test_visar_shocks import fringe_images
 
-CONTEXT = Path(__file__).resolve().parents[1] / "scripts" / "metro_context.py"
+
+def test_metro_template_matches_recorded_sources():
+    assert devices.VISAR_DEVICES == VISAR_DEVICES
+    assert devices.VAREX_SOURCES == VAREX_SOURCES
 
 
-def test_frontend_loads_both_proposals_without_worker_dependencies(tmp_path):
+def test_moved_contexts_load_without_worker_dependencies(tmp_path):
+    copy = shutil.copytree(CONTEXT.parent, tmp_path / "metro", symlinks=True)
+    directory = copy.rename(tmp_path / "experiment")
+    assert not (directory / "dipole_analysis").is_symlink()
     cameras = ("KEPLER1", "KEPLER2", "VISAR_2w", "VISAR_1w", "SOP")
-    calibration = tmp_path / "calibration.toml"
+    calibration = directory / "calibration.toml"
     calibration.write_text(toml.dumps({name: {} for name in ("global", *cameras)}))
-    source = "\n".join(
-        line.split(":", 1)[0] + f": {str(calibration)!r},"
-        if line.startswith(("    6659: ", "    11658: "))
-        else line
-        for line in CONTEXT.read_text().splitlines()
-    )
     subprocess.run(
         [
             sys.executable,
+            "-I",
             "-c",
             """
 import sys
+from pathlib import Path
 
 import metropc.euxfel
 from metropc.frontend import Context
 
-blocked = {'cv2', 'fabio', 'hexrd', 'pyFAI'}
+blocked = {'dipole_analysis', 'damnit', 'cv2', 'fabio', 'hexrd', 'pyFAI'}
 if sys.version_info >= (3, 11):
     blocked.add('toml')
 assert not blocked.intersection(sys.modules)
 sys.modules.update(dict.fromkeys(blocked))
-source = sys.stdin.read()
+historical = Path(sys.argv[1])
 for setup, view in [(11658, 'DiPOLE/1030nm/CH1/profile'),
-                       (6659, 'VAREX/shockFraction')]:
-    ctx = Context(source, path=sys.argv[1], event_alias='train',
-                  parameters={'instrument_setup': setup})
-    assert 'VISAR/shotSummary' in ctx.views
-    assert 'info/VISAR' in ctx.views
-    assert view in ctx.views
+                    (6659, 'VAREX/shockFraction'), (None, 'VAREX/shot/varex1')]:
+    path = historical if setup else historical.with_name('context.py')
+    params = ({'instrument_setup': setup, 'calibration_file': 'calibration.toml'}
+              if setup else {'visar_calibration_file': 'calibration.toml'})
+    for replay in (False, True):
+        if replay:
+            params.update(proposal=setup or 1234, replay_run=1111)
+        ctx = Context(path.read_text(), path=str(path), event_alias='train',
+                      parameters=params, features=['replay'] if replay else [])
+        import dipole_views
+        assert Path(dipole_views.__file__).parent.parent == path.parent
+        assert 'VISAR/shotSummary' in ctx.views
+        assert 'info/VISAR' in ctx.views
+        assert view in ctx.views
 """,
-            str(CONTEXT),
+            str(directory / CONTEXT.name),
         ],
-        input=source,
-        text=True,
+        cwd=tmp_path,
         check=True,
     )
 
@@ -72,8 +84,8 @@ def test_staged_profile_only_publishes_matched_shots(stages, tmp_path):
     calibration.write_text("[global]\n")
     profile = "view#DiPOLE/1030nm/CH1/"
     send = stages(
-        "from hed_6659.metro.profiles import ProfileScope\n"
-        "from hed_6659.metro.visar import streak_views\n"
+        "from dipole_views.profiles import ProfileScope\n"
+        "from dipole_views.visar import streak_views\n"
         "scope = ProfileScope(1030, window_ns=(-10.0, 40.0))\n"
         f"streak_views(11658, {str(calibration)!r}, replay_run=1, "
         "camera_windows={}, profiles=(scope,))",
@@ -161,10 +173,9 @@ def test_staged_shot_info_updates_only_for_the_matching_varex_shot(stages, tmp_p
     calibration = tmp_path / "synthetic.toml"
     calibration.write_text("[global]\n[KEPLER1]\n")
     send = stages(
-        "from hed_6659.metro.visar import streak_views\n"
-        "from hed_6659.visar import OffsetWindow\n"
+        "from dipole_views.visar import offset_window, streak_views\n"
         f"streak_views(6659, {str(calibration)!r}, replay_run=7, "
-        "camera_windows={'KEPLER1': [OffsetWindow(1, 1)]})\n"
+        "camera_windows={'KEPLER1': [offset_window(1, 1)]})\n"
         "@View.Compute_Reduce(name='VAREX/shotInfo', hidden=True)\n"
         "def xrd(tid: 'internal#train_id'):\n"
         "    if tid in (100, 203, 302):\n"
@@ -190,6 +201,47 @@ def test_staged_shot_info_updates_only_for_the_matching_varex_shot(stages, tmp_p
     assert send(0, 302, 7) == {}
 
 
+def test_kepler_displays_trim_padding_before_downsampling(tmp_path):
+    calibration = tmp_path / "synthetic.toml"
+    calibration.write_text("[global]\n[KEPLER1]\n[KEPLER2]\n[VISAR_1w]\n[SOP]\n")
+    views = Context(
+        CONTEXT.read_text(),
+        path=str(CONTEXT),
+        event_alias="train",
+        parameters={"instrument_setup": 6659, "calibration_file": str(calibration)},
+    ).views
+    pixels = np.zeros((14, 17), dtype=np.uint16)
+    pixels[1:10, 3:14] = 100
+    pixels[5, :] = 0  # An interior zero row belongs to the image.
+    frame = xr.DataArray(
+        pixels,
+        attrs={"corrected": True, "sweep_ns": 20, "sweep_delay_ns": 0, "fel_ns": 1.0},
+    )
+    time = np.arange(17) * 0.25
+    space = np.arange(14) * 2 - 13
+    shot = views["KEPLER1/shot"](((frame, time, space), (2.0,)))
+    expected = pixels[1:10:4, 3:14:4]
+    np.testing.assert_array_equal(shot, expected)
+    np.testing.assert_array_equal(shot["Time [ns]"], time[3:14:4])
+    np.testing.assert_array_equal(shot["Distance [um]"], space[1:10:4])
+    assert set(shot.attrs["vlines"]) == {1.0, 2.0}
+    assert shot.dtype == pixels.dtype
+
+    for view, key in (("reference", "references"), ("shutterFrame", "shutter_frames")):
+        image = views[f"KEPLER2/{view}"]({key: {"KEPLER2": frame}})
+        np.testing.assert_array_equal(image, expected)
+        np.testing.assert_array_equal(image["Row [px]"], [1, 5, 9])
+        np.testing.assert_array_equal(image["Column [px]"], [3, 7, 11])
+
+    for camera, image in (
+        ("KEPLER1", xr.zeros_like(frame)),
+        ("KEPLER1", frame.assign_attrs(corrected=False)),
+        ("VISAR_1w", frame),
+    ):
+        shot = views[f"{camera}/shot"](((image, None, None), ()))
+        np.testing.assert_array_equal(shot, image.values[::4, ::4])
+
+
 def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):
     calibration = tmp_path / "synthetic.toml"
     calibration.write_text(
@@ -201,10 +253,9 @@ def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):
         )
     )
     source = (
-        "from hed_6659.metro.visar import streak_views\n"
-        "from hed_6659.visar import OffsetWindow\n"
+        "from dipole_views.visar import offset_window, streak_views\n"
         f"streak_views(11658, {str(calibration)!r}, replay_run=1, "
-        "camera_windows={'KEPLER1': [OffsetWindow(1, 1)]})"
+        "camera_windows={'KEPLER1': [offset_window(1, 1)]})"
     )
     prefix = "view#KEPLER1/"
     send = stages(source, subscriptions=(prefix + "shot", prefix + "matchStatus"))
@@ -230,7 +281,7 @@ def test_missing_dewarp_file_preserves_recorded_frame(stages, tmp_path):
 
 
 def test_file_replay_matches_uncalibrated_frames_across_workers_and_laps(
-    stages, tmp_path, monkeypatch
+    stages, tmp_path
 ):
     calibration = tmp_path / "synthetic.toml"
     cameras = ("KEPLER1", "VISAR_2w", "VISAR_1w", "SOP")
@@ -245,11 +296,11 @@ def test_file_replay_matches_uncalibrated_frames_across_workers_and_laps(
     def missing_opencv(self, image, sweep):
         raise ModuleNotFoundError(name="cv2")
 
-    monkeypatch.setattr(StreakCamera, "_correct", missing_opencv)
     prefix = "view#KEPLER1/"
     send = stages(
         source,
         features=("replay",),
+        patch=("dipole_views.visar.StreakCamera._correct", missing_opencv),
         subscriptions=(prefix + "shot", prefix + "info", "view#VISAR/shotSummary"),
     )
     stream, key = VISAR_DEVICES["KEPLER1"]["detector"]

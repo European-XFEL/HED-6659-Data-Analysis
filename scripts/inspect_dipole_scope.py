@@ -20,8 +20,8 @@ import numpy as np
 from extra_data import DataCollection
 from extra_data.exceptions import PropertyNameError, SourceNameError
 
-from hed_6659.utils import dipole_trigger
-from hed_6659.visar.scope import OUTPUT, decode_scope
+from dipole_analysis.utils import dipole_trigger
+from dipole_analysis.visar.scope import OUTPUT, decode_scope
 
 FIELDS = (
     "run",

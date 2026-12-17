@@ -10,7 +10,13 @@ import pytest
 import toml
 import xarray as xr
 
-from hed_6659.visar import VISAR, OffsetWindow, VISARResult, visar, write_visar_h5
+from dipole_analysis.visar import (
+    VISAR,
+    OffsetWindow,
+    VISARResult,
+    visar,
+    write_visar_h5,
+)
 
 
 @pytest.fixture
@@ -333,13 +339,13 @@ sys.modules["extra_data"] = None
 sys.modules["h5netcdf"] = None
 sys.modules["h5py"] = None
 
-from hed_6659.visar import VISARResult
+from dipole_analysis.visar import VISARResult
 from xarray import Dataset
 
 result = VISARResult("SOP", Dataset(), Dataset(), Dataset())
 del sys.modules["h5netcdf"], sys.modules["h5py"]
 
-from hed_6659.visar import write_visar_h5
+from dipole_analysis.visar import write_visar_h5
 
 write_visar_h5(result, sys.argv[1])
 """

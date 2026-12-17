@@ -4,7 +4,7 @@ import h5py
 import numpy as np
 import pytest
 
-from hed_6659.xrd import (
+from dipole_analysis.xrd import (
     get_azimuthal_integrator,
     get_multi_geometry,
     integrate_multiple,

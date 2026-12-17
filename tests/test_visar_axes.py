@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from hed_6659.visar import space_axis_um, time_axis_ns
+from dipole_analysis.visar import space_axis_um, time_axis_ns
 
 
 def test_time_axis_uses_ascending_coefficients_and_fractional_dipole_zero():
@@ -83,7 +83,7 @@ def test_axis_api_imports_without_extra_data():
     script = """
 import sys
 sys.modules["extra_data"] = None
-from hed_6659.visar import space_axis_um, time_axis_ns
+from dipole_analysis.visar import space_axis_um, time_axis_ns
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -95,7 +95,7 @@ from hed_6659.visar import space_axis_um, time_axis_ns
 def test_camera_axes_use_selected_run_timing_and_preserve_train_coordinates(
     rate, fel_offset
 ):
-    from hed_6659.visar.visar import CalibrationData, _StreakCamera
+    from dipole_analysis.visar.visar import CalibrationData, _StreakCamera
 
     camera = object.__new__(_StreakCamera)
     camera._frame_selection = ({100: 101, 200: 201}, 80)

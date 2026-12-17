@@ -5,8 +5,11 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from hed_6659.xrd import export, panel
-from hed_6659.xrd.shock_fraction import estimate_shock_fraction, plot_shock_fraction
+from dipole_analysis.xrd import export, panel
+from dipole_analysis.xrd.shock_fraction import (
+    estimate_shock_fraction,
+    plot_shock_fraction,
+)
 
 
 def test_weighted_asymmetric_fit():
@@ -68,7 +71,14 @@ def test_run_pairs_only_preceding_fel_only_trains(monkeypatch, tmp_path):
         lineout=lineouts[tid], kind=processor.trains[tid]
     )
     monkeypatch.setattr(export, "_write_products", lambda result, directory: set())
-    absent = export._write_run(processor, tmp_path)
+    observed = []
+    absent = export._write_run(
+        processor, tmp_path, on_result=lambda result, fit: observed.append((result, fit))
+    )
+    assert [result.lineout for result, _ in observed] == list(lineouts.values())
+    assert [(fit.preshot_id, fit.shot_id) for _, fit in observed if fit] == [
+        (20, 30), (60, 80),
+    ]
     assert absent == {f"shock_fraction_tid_{tid}.png" for tid in (10, 50, 70, 75)}
 
     processor.analyze_train.assert_any_call(30)

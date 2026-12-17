@@ -7,7 +7,11 @@ import cv2
 import numpy as np
 import pytest
 
-from hed_6659.visar import build_dewarp_maps, correct_binned_image, correct_kepler_image
+from dipole_analysis.visar import (
+    build_dewarp_maps,
+    correct_binned_image,
+    correct_kepler_image,
+)
 
 
 @pytest.mark.parametrize("width", [2, 3])
@@ -90,7 +94,7 @@ def test_image_api_imports_without_extra_data():
     script = """
 import sys
 sys.modules["extra_data"] = None
-from hed_6659.visar import build_dewarp_maps, correct_binned_image, correct_kepler_image
+from dipole_analysis.visar import build_dewarp_maps, correct_binned_image, correct_kepler_image
 """
     subprocess.run([sys.executable, "-c", script], check=True)
 
@@ -101,7 +105,7 @@ def test_camera_image_preserves_train_coordinates_and_caches_pixels(
 ):
     import xarray as xr
 
-    from hed_6659.visar import visar
+    from dipole_analysis.visar import visar
 
     raw, map_x, map_y, kepler_expected = kepler_sample
     camera = object.__new__(getattr(visar, camera_name))
@@ -128,7 +132,7 @@ def test_camera_image_preserves_train_coordinates_and_caches_pixels(
 
 
 def test_camera_calibration_reads_maps_for_the_selected_sweep(tmp_path):
-    from hed_6659.visar.visar import CalibrationData
+    from dipole_analysis.visar.visar import CalibrationData
 
     points = [[0, 0, 0, 0], [1, 0, 1, 0], [0, 2, 0, 2], [1, 2, 1, 2]]
     np.savetxt(tmp_path / "10ns.csv", points, delimiter=",")

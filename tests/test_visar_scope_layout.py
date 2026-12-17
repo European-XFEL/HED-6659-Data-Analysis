@@ -5,13 +5,15 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from hed_6659.visar import DIPOLE
-from hed_6659.visar.scope import scope_layout
+from dipole_analysis.visar import DIPOLE, OffsetWindow
+from dipole_analysis.visar.scope import scope_layout
 from scripts.inspect_dipole_scope import inspect_run
 
 POINTS = 8
 TRIGGER_LEVEL = 1.44
 SCOPE_SOURCE = "HED_PLAYGROUND/SCOPE/TEXTRONIX_TEST"
+PROFILE_SCOPE = "HED_DIPOLE/SCOPE/PROFILES_515"
+CH2 = f"{PROFILE_SCOPE}:ch2.output"
 TRIGGER_SOURCE = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE"
 
 
@@ -164,3 +166,54 @@ def test_dipole_trace_reads_exact_acquisition_from_scope_layout(packed, monkeypa
     assert waveform["storage_tag"] == (100 if packed else 111)
     assert waveform["sample_start"] == (POINTS if packed else 0)
     assert waveform["sample_count"] == POINTS
+
+
+@pytest.fixture
+def dual_scope_trace(monkeypatch):
+    run = RecordedScopeRun()
+    run.instrument_sources.add(CH2)
+    run.values[PROFILE_SCOPE, "samplerate"] = [10e9]
+    signal = np.zeros((3, 16))
+    signal[:, 5:8] = [1, 3, 2]
+    run.values[CH2, "data.corrected"] = signal
+    run.values[CH2, "data.signal"] = np.zeros_like(signal)
+
+    def trace(date, proposal=12345, **kwargs):
+        run.run_metadata = lambda: {"creationDate": date, "proposalNumber": proposal}
+        laser = DIPOLE(None, run, **kwargs)
+        energy = xr.DataArray([20, 12], dims="trainId", coords=laser.dataset.coords)
+        monkeypatch.setattr(laser, "energy", lambda: energy)
+        return laser.trace(margin=0)
+
+    return trace
+
+
+def test_before_2026_keeps_ch1_even_with_ch2_present(dual_scope_trace):
+    power = dual_scope_trace("20251231T235959Z")
+    np.testing.assert_allclose(power.attrs["durations"], [2, np.nan])
+    np.testing.assert_allclose(power[0], np.array([2, 1]) / 3 * (20 / 2e-9))
+
+
+@pytest.mark.parametrize("date", ["20260101T000000Z", "20270101T000000Z", None])
+def test_modern_or_undated_run_uses_corrected_ch2_and_sample_rate(
+    dual_scope_trace, date
+):
+    power = dual_scope_trace(date)
+    np.testing.assert_allclose(power["time [ns]"], [0, 0.1, 0.2])
+    np.testing.assert_allclose(power.attrs["durations"], [0.3, np.nan])
+    np.testing.assert_allclose(power[0], np.array([1, 3, 2]) * 20 / 6 / 0.3e-9)
+
+
+@pytest.mark.parametrize("proposal", [9316, 11658])
+def test_ch2_offset_and_override(dual_scope_trace, proposal):
+    default = dual_scope_trace("20261206T030609Z", proposal)
+    exact = dual_scope_trace(
+        "20261206T030609Z",
+        proposal,
+        dipole_windows={"dipole_trace": [OffsetWindow(0, 0)]},
+    )
+    (shot,) = json.loads(default.attrs["train_id_association"])["waveforms"]
+    assert (shot["trigger_id"], shot["acquisition_tag"]) == (111, 121)
+    (shot,) = json.loads(exact.attrs["train_id_association"])["waveforms"]
+    assert (shot["trigger_id"], shot["acquisition_tag"]) == (111, 111)
+    np.testing.assert_allclose(default.attrs["durations"], [0.3, np.nan])

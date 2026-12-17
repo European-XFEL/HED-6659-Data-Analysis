@@ -7,8 +7,8 @@ from pathlib import Path
 
 import toml
 
-from hed_6659.visar import save_visar_run
-from hed_6659.xrd import save_xrd_run
+from dipole_analysis.visar import save_visar_run
+from dipole_analysis.xrd import save_xrd_run
 
 DEFAULT_CONFIG = Path(
     "/gpfs/exfel/exp/HED/202405/p006659/usr/Shared/online-processing/config_6659.toml"
@@ -32,8 +32,11 @@ def process(proposal, run, output, config=DEFAULT_CONFIG):
             source=varex_config["calibration"],
             target=varex_config["projection"],
         )
-        visar.result()
+        visar_result = visar.result()
         varex.result()
+        _, failed = visar_result
+        if failed:
+            raise RuntimeError(f"VISAR processing failed for {', '.join(failed)}")
 
 
 if __name__ == "__main__":
