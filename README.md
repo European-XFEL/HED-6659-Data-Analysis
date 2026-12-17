@@ -73,6 +73,20 @@ contribute even if it has no group of its own.
 
 ### Metro
 
+For live images with fixed trigger offsets, load [context_minimal.py](contexts/metro/context_minimal.py)
+with the adjacent `dipole_views` directory. Leave `varex_offset=0` and
+`visar_offset=1` for p9316. Check both `VISAR_2w/shot` and
+`VISAR_2w/shotAtTrigger` because HAM can tag either train. The scalar trigger
+views report timer matches even when the camera frame is missing.
+
+The minimal context uses the p9316 VISAR calibration by default. Check
+`visar_calibration_file` for a startup override before loading. The corrected
+streak images show the calibrated FEL time as a vertical line when the
+camera train has the required timing readbacks. The marker gives the
+expected time, even during laser-only operation. VAREX shows raw pixels.
+Preshots mark the start of a PPU sequence unless it coincides with a DiPOLE
+shot. This context does no dark subtraction or DAMNIT publishing.
+
 You can move or copy the whole [Metro directory](contexts/metro) to any path
 visible to the frontend and workers. Keep `dipole_views` beside the context
 files. It includes the camera and panel paths in `dipole_views/devices.py`.

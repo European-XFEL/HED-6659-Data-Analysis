@@ -56,25 +56,22 @@ def _dewarp(map_path, shape):
     return build_dewarp_maps(np.loadtxt(map_path, delimiter=","), shape)
 
 
-class StreakCamera(ViewGroup):
-    """Pool correction and display views for one proposal-specific camera."""
+class StreakDisplay(ViewGroup):
+    """Camera geometry and calibrated axes shared by both trigger strategies."""
 
     downsample: Parameter = 4
-    rot90: Parameter = 1
-    fliplr: Parameter = False
-    flipud: Parameter = False
 
     def __init__(self, camera, calibration, *, channel="output"):
         config = VISAR_DEVICES[camera]
         source, key = config["detector"]
-        detector = f"{source.rsplit(':', 1)[0]}:{channel}[{key}]"
+        self.detector = f"{source.rsplit(':', 1)[0]}:{channel}[{key}]"
         self.camera = camera
         self.calibration = calibration
         self.fliplr = camera in ("VISAR_1w", "VISAR_2w")
         arm = {"arm": config["arm"]} if "arm" in config else {}
         super().__init__(
             prefix=f"{camera}/",
-            detector=detector,
+            detector=self.detector,
             control=config["ctrl"],
             timing=config["trigger"],
             **arm,
@@ -82,14 +79,6 @@ class StreakCamera(ViewGroup):
 
     def _calibration(self, name, sweep):
         return self.calibration.get(name, {}).get(f"{sweep}ns")
-
-    @View.Image(name="{prefix}rawData")
-    def raw(self, image: "{detector}"):
-        if np.ndim(image) == 2:
-            data = np.rot90(image, self.rot90)
-            if self.flipud:
-                data = np.flipud(data)
-            return np.fliplr(data) if self.fliplr else data
 
     @View.Scalar(name="{prefix}sweepTime")
     def sweep_time(
@@ -116,15 +105,7 @@ class StreakCamera(ViewGroup):
             if np.isfinite(value):
                 return value
 
-    @View.Compute(name="{prefix}frame", hidden=True, skip_empty=False)
-    def frame(
-        self,
-        image: "{detector}",
-        tid: "internal#train_id",
-        sweep: "{prefix}sweepTime" = None,
-        sweep_delay: "{prefix}sweepDelay" = None,
-        arm: "view#[by-index]{prefix}armSettings*" = None,
-    ):
+    def prepare_frame(self, image, tid, sweep, sweep_delay, arm=None):
         # Camera observations remain eligible for matching even if calibration
         # is missing, so a second observation can still make a shot ambiguous.
         if np.ndim(image) != 2 or not image.size:
@@ -248,6 +229,31 @@ class StreakCamera(ViewGroup):
             coords={dims[0]: rows[::downsample], dims[1]: cols[::downsample]},
             attrs=attrs,
         )
+
+
+class StreakCamera(StreakDisplay):
+    rot90: Parameter = 1
+    fliplr: Parameter = False
+    flipud: Parameter = False
+
+    @View.Image(name="{prefix}rawData")
+    def raw(self, image: "{detector}"):
+        if np.ndim(image) == 2:
+            data = np.rot90(image, self.rot90)
+            if self.flipud:
+                data = np.flipud(data)
+            return np.fliplr(data) if self.fliplr else data
+
+    @View.Compute(name="{prefix}frame", hidden=True, skip_empty=False)
+    def frame(
+        self,
+        image: "{detector}",
+        tid: "internal#train_id",
+        sweep: "{prefix}sweepTime" = None,
+        sweep_delay: "{prefix}sweepDelay" = None,
+        arm: "view#[by-index]{prefix}armSettings*" = None,
+    ):
+        return self.prepare_frame(image, tid, sweep, sweep_delay, arm)
 
     @View.Image_Reduce(name="{prefix}reference")
     def reference(self, result: "VISAR/association"):
@@ -804,7 +810,7 @@ def proposal_windows(proposal, run_id):
     return {camera: (offset_window(*limits),) for camera, limits in offsets.items()}
 
 
-def _load_calibration(calibration_file):
+def load_calibration(calibration_file):
     try:
         import tomllib
     except ModuleNotFoundError:  # Python 3.10
@@ -853,7 +859,7 @@ def streak_views(
         if sample_source is None:
             raise ValueError(f"Set sample_source for HED proposal {proposal}")
     config = (
-        _load_calibration(calibration_file) if calibration_file is not None else None
+        load_calibration(calibration_file) if calibration_file is not None else None
     )
     cameras = {
         camera: (VISARCamera if camera != "SOP" else StreakCamera)(
