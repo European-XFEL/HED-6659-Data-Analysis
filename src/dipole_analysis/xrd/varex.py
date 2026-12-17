@@ -17,6 +17,9 @@ from .result import PanelFrame, XRDResult
 if TYPE_CHECKING:
     from .projection import Projection
 
+# Add proposals here when the panels were mounted as in p6659.
+OLD_ORIENTATION_PROPOSALS = {6659}
+
 
 def geometry_inputs(calibration_file):
     """Prepare the HEXRD projection and locate the virtual PONI from the TOML."""
@@ -51,12 +54,15 @@ class XRDGeometry:
         """Project and integrate complete pairs, retaining provenance for partial pairs."""
         projected = lineout = cake = None
         if all(panel.image is not None for panel in panels.values()):
-            projected = self.projection.project(
-                {
-                    "Varex1": np.rot90(np.fliplr(panels["VAREX1"].image), k=1),
-                    "Varex2": np.rot90(np.fliplr(panels["VAREX2"].image), k=3),
-                }
-            )
+            # Orient only the HEXRD inputs. Keep the native panels for export.
+            first = panels["VAREX1"].image
+            second = panels["VAREX2"].image
+            if proposal in OLD_ORIENTATION_PROPOSALS:
+                first = np.rot90(np.fliplr(first), k=1)
+                second = np.rot90(np.fliplr(second), k=3)
+            else:
+                second = np.rot90(second, k=2)
+            projected = self.projection.project({"Varex1": first, "Varex2": second})
             options = {
                 "unit": "q_A^-1",
                 "correctSolidAngle": False,
