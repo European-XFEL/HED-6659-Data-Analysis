@@ -32,8 +32,11 @@ def process(proposal, run, output, config=DEFAULT_CONFIG):
             source=varex_config["calibration"],
             target=varex_config["projection"],
         )
-        visar.result()
+        visar_result = visar.result()
         varex.result()
+        _, failed = visar_result
+        if failed:
+            raise RuntimeError(f"VISAR processing failed for {', '.join(failed)}")
 
 
 if __name__ == "__main__":

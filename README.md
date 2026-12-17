@@ -32,6 +32,22 @@ maps under version control in the experiment directories. Record local edits
 and the library revision used for each processing campaign. A non-editable
 installation keeps checkout edits from changing an active deployment.
 
+### VAREX panel orientation
+
+Standalone processing, DAMNIT and Metro use the proposal number to orient
+the panels for HEXRD projection. For 6659, both panels are flipped left to
+right, then VAREX1 is rotated 90° counterclockwise and VAREX2 90° clockwise.
+The default for 9316 and all unlisted proposals keeps VAREX1 as recorded
+and rotates VAREX2 by 180°. The individual panel images keep their native
+orientation.
+
+To include another proposal with the 6659 mounting, add its number to
+`OLD_ORIENTATION_PROPOSALS` in [varex.py](src/dipole_analysis/xrd/varex.py).
+The set currently contains only `6659`.
+
+Set the recorded proposal for Metro replay. Select the matching calibration
+separately, for example `varex_calibration_9316.toml` for 9316.
+
 ### DAMNIT
 
 Edit [context.py](contexts/damnit/context.py) to select the proposal,
@@ -41,6 +57,14 @@ Relative paths start in the database directory. The sibling
 [dipole_groups](contexts/damnit/dipole_groups) files define the variables,
 dependencies and processing for each group. DAMNIT supplies `damnit_ctx`
 when it runs the context.
+
+For p9316, `Metadata/Sample` shows the MyMDC sample name. The separate
+`Metadata/SampleID` column (`Metadata.sample_id`) calls
+`dipole_analysis.utils.run_sample_name(run)`. It reads
+`COMP_HED_IA2_DLC/MDL/DlcSampleMover.actualSampleName` at the DiPOLE trigger.
+Without a shot it uses FEL-only triggers, or the distinct names recorded
+throughout the run if there are no triggers. XRD stores the name separately
+for each exposure. A missing readback at a trigger gives `-`.
 
 Each VISAR group selects one camera for its output. Shock detection pools
 evidence for the same laser trigger from all recorded KEPLER and VISAR
@@ -79,3 +103,43 @@ Publishing is off by default and unavailable in file replay.
 Keep the DAMNIT group instance and variable names in sync with the publishers
 in `dipole_views/damnit*.py`. For example, Metro writes the laser energy to
 `dipole_analysis.energy`.
+
+## Reprocess standalone VISAR and VAREX files
+
+Use the Python environment that runs [runner.py](scripts/runner.py). From the
+checkout, give [reprocess.py](scripts/reprocess.py) the proposal, output root
+and runs. For example, preview a batch, then run up to two runs at once locally.
+
+```sh
+python scripts/reprocess.py 6659 output 383 1109-1111 --dry-run
+python scripts/reprocess.py 6659 output 383 1109-1111 --jobs 2
+```
+
+For Slurm, specify the cluster and optionally a partition. This example
+submits an array to Maxwell with up to eight runs in progress. Add
+`--dry-run` to inspect the submission without creating files or jobs.
+
+```sh
+python scripts/reprocess.py 6659 output 383 1109-1111 1120-1140 \
+    --cluster maxwell --partition exfel --jobs 8
+```
+
+Run numbers, comma lists and inclusive ranges can be mixed. Use `@runs.txt`
+for a file with one number, list or range per line. Overlaps are processed
+once. For proposals other than 6659, supply `--config PATH` with the VISAR
+and VAREX settings for that proposal.
+
+Each run refreshes `output/rNNNN/{VISAR,VAREX}` in place. Files from cameras
+or trains absent on the new pass can remain. Choose a fresh output root for
+a clean set. DAMNIT is unaffected.
+
+`--jobs` defaults to two runs. Each starts separate VISAR and VAREX processes.
+Slurm requests two CPUs per task and groups selections above 1,000 runs into
+sequential batches within the array. The compute nodes need access to the
+same Python environment, checkout, working directory, calibrations and data.
+
+The local command finishes the selection and returns a nonzero status if any
+run fails, including a failed VISAR camera. Check `output/logs/rNNNN.log`
+for each attempt. Slurm returns after submission. Check the array tasks
+with `sacct -M maxwell -j JOB_ID` and see `output/logs/slurm-JOBID_TASKID.log`
+for the run numbers and status of each task.

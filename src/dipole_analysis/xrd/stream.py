@@ -70,7 +70,7 @@ class XRDStream:
     Shot and preshot pairing remains local to each acquisition.
     """
 
-    def __init__(self, calibration_file, *, dark_alpha=1 / 30, proposal=6659):
+    def __init__(self, calibration_file, *, dark_alpha=1 / 30, proposal=0):
         if not 0 < dark_alpha <= 1:
             raise ValueError("dark_alpha must be in (0, 1]")
         self.calibration_file = calibration_file

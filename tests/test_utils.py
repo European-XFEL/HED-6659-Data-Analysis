@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 from extra_data import DataCollection
 
-from dipole_analysis.utils import ppu_trigger, sample_name
+from dipole_analysis.utils import ppu_trigger, run_sample_name, sample_name
 
 SAMPLE_POSITION_LIST = "HED_PLAYGROUND/MDL/SamplePositionList_2"
 SAMPLE_MOVER = "COMP_HED_IA2_DLC/MDL/DlcSampleMover"
@@ -56,8 +56,15 @@ def test_sample_name_uses_the_actual_name_on_the_selected_train(sample_run):
 @pytest.mark.parametrize(
     ("proposal", "source", "other_source", "other_key"),
     [
-        pytest.param(6659, SAMPLE_MOVER, SAMPLE_POSITION_LIST, "actualSampleName", id="6659"),
-        pytest.param(11658, SAMPLE_POSITION_LIST, SAMPLE_MOVER, "sampleName", id="11658"),
+        pytest.param(
+            6659, SAMPLE_MOVER, SAMPLE_POSITION_LIST, "actualSampleName", id="6659"
+        ),
+        pytest.param(
+            9316, SAMPLE_MOVER, SAMPLE_POSITION_LIST, "actualSampleName", id="9316"
+        ),
+        pytest.param(
+            11658, SAMPLE_POSITION_LIST, SAMPLE_MOVER, "sampleName", id="11658"
+        ),
     ],
 )
 def test_sample_name_without_the_proposal_property(
@@ -70,6 +77,7 @@ def test_sample_name_without_the_proposal_property(
     with sample_run(properties, proposal=proposal) as run:
         assert sample_name(run, 100) == "-"
         assert sample_name(run) == "-"
+        assert run_sample_name(run) == "-"
 
 
 @pytest.mark.parametrize(
@@ -80,6 +88,12 @@ def test_sample_name_without_the_proposal_property(
             ["mover-Z", "UNKNOWN", "mover-A", "-", "", "mover-Z"],
             ["", "UNKNOWN", "mover-A", "mover-Z"],
             id="6659",
+        ),
+        pytest.param(
+            9316,
+            ["foil-Z", "foil-A", "foil-Z", "-", "foil-A", "foil-A"],
+            ["foil-A", "foil-Z"],
+            id="9316",
         ),
         pytest.param(
             11658,
@@ -96,17 +110,27 @@ def test_sample_name_uses_only_the_proposal_source_on_each_train(
         {
             SAMPLE_POSITION_LIST: {
                 "actualSampleName": [
-                    b"actual", b"position-101", b"position-103", b"position-104"
+                    b"actual",
+                    b"position-101",
+                    b"position-103",
+                    b"position-104",
                 ]
             },
             SAMPLE_MOVER: {
+                "actualSampleName": [
+                    b"foil-Z",
+                    b"foil-A",
+                    b"foil-Z",
+                    b"foil-A",
+                    b"foil-A",
+                ],
                 "sampleName": [
                     b"mover-Z",
                     b"UNKNOWN",
                     b"mover-A",
                     b"",
                     b"mover-Z",
-                ]
+                ],
             },
         },
         proposal=proposal,
@@ -118,6 +142,26 @@ def test_sample_name_uses_only_the_proposal_source_on_each_train(
         assert [sample_name(run, tid) for tid in run.train_ids] == expected
         assert sample_name(run) == run_names
         assert sample_name(run, 106) == "-"
+
+
+@pytest.mark.parametrize(
+    ("shot", "preshot", "expected"),
+    [
+        (102, 100, "foil-B"),
+        (101, 100, "-"),  # The mover has no readback on the shot train.
+        (None, 100, "foil-A"),
+        (None, None, "foil-A, foil-B"),
+    ],
+)
+def test_run_sample_name_prefers_shot_then_preshot(sample_run, shot, preshot, expected):
+    properties = {SAMPLE_MOVER: {"actualSampleName": [b"foil-A", b"foil-B", b"foil-A"]}}
+    for timer, train in [("DIPOLE", shot), ("PPU", preshot)]:
+        if train is not None:
+            source = f"HED_PLAYGROUND/MDL/MASTER_TIMER_{timer}"
+            properties[source] = {"sequenceStart": [train] * 3}
+
+    with sample_run(properties, proposal=9316) as run:
+        assert run_sample_name(run) == expected
 
 
 def test_6659_uses_mover_without_a_position_list(sample_run):

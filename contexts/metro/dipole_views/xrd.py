@@ -191,7 +191,7 @@ class VAREX(ViewGroup):
         calibration_file,
         *,
         replay_run=None,
-        proposal=6659,
+        proposal=0,
         sample_source=SAMPLE,
         direct=False,
         panel1_da=PANEL1_DA,

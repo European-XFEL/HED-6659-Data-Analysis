@@ -345,8 +345,9 @@ def small_geometry(monkeypatch):
     return geometry, integrate1d, integrate2d
 
 
+@pytest.mark.parametrize("proposal", [6659, 9316])
 def test_replay_integrates_and_pairs_two_distributed_exposures(
-    stages, small_geometry, monkeypatch, tmp_path
+    stages, small_geometry, monkeypatch, tmp_path, proposal
 ):
     # Model queued trains reaching the reducer after a slow file-replay integration.
     check_arrival = ReduceContext.is_event_in_time
@@ -377,7 +378,7 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
         HED_CONTEXT.read_text(),
         features=("replay",),
         parameters={
-            "proposal": 9876,
+            "proposal": proposal,
             "replay_run": 7,
             "visar_calibration_file": str(calibration),
             "varex_calibration_file": "small.toml",
@@ -420,7 +421,10 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
             np.testing.assert_array_equal(frame, values[::2, ::2])
             assert tuple(frame.attrs["dark_train_ids"]) == (100, 101)
             assert frame.attrs["run_number"] == 7
-        projection = np.rot90(np.fliplr(panel1), 1) + np.rot90(np.fliplr(panel2), 3)
+        if proposal == 6659:
+            projection = panel1.T + panel2[::-1, ::-1].T
+        else:
+            projection = panel1 + panel2[::-1, ::-1]
         np.testing.assert_array_equal(out[prefix + "projection"], projection)
         options = {
             "unit": "q_A^-1",
