@@ -21,11 +21,13 @@ VAREX/darkStatus shows the shutter readbacks, whether each panel has a
 frame on this train and the last train that updated its dark. VAREX uses
 isOpened first and falls back to the switch if that readback is unavailable.
 
-VAREX/triggerStatus shows both PPU timers, the DiPOLE timer and the last
-shot and preshot decisions. During acquisition, if the master PPU timer is missing or
-stale, VAREX accepts a single-train PPU start on the exact train when the
-DiPOLE timer is present and points elsewhere. DiPOLE shots take priority.
-The fallback cannot recover a train missing from the live stream.
+triggerFEL and triggerDipole show the sequenceStart train IDs from
+MASTER_TIMER_PPU and MASTER_TIMER_DIPOLE. VAREX uses the same timers for
+preshots and shots. A simultaneous start counts as a shot. Check
+VAREX/triggerStatus for both timers and the last capture decisions.
+If a later train arrives first, VAREX keeps the preceding darks for the
+announced preshot until it arrives, another exposure or a new acquisition.
+Only the panels tagged with the preshot train ID are used.
 
 Metro can deliver the streak frames at trigger +1 before the trigger itself,
 even with PATIENT matching. The live context keeps these frames for the
@@ -68,7 +70,7 @@ from pathlib import Path
 from dipole_views.damnit import DamnitPublisher
 from dipole_views.transfers import LiveTransfers
 from dipole_views.visar import offset_window, streak_views, trigger_views
-from dipole_views.xrd import PANEL1_DA, PANEL2_DA, VAREX
+from dipole_views.xrd import MASTER_PPU, PANEL1_DA, PANEL2_DA, VAREX
 
 parameters(
     visar_calibration_file="/gpfs/exfel/exp/HED/202601/p009316/usr/Software/tmichela/configuration/visar_calibration_11658.toml",
@@ -112,7 +114,7 @@ VAREX(
     panel1_da=varex1_da,
     panel2_da=varex2_da,
 )
-trigger_views()
+trigger_views(fel_trigger=MASTER_PPU)
 if not replay:
     parameters(transfer_timeout_s=2.0)
     LiveTransfers(transfer_timeout_s)

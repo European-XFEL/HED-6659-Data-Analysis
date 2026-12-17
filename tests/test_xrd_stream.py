@@ -195,3 +195,36 @@ def test_partial_results_require_no_geometry_and_failed_preshot_invalidates_fit(
             train(33, fel_start=33)
     _, fit = train(34, dipole_start=34)
     assert fit is None
+
+
+@pytest.mark.parametrize("announcement", [90, 92])
+def test_late_preshot_uses_only_preceding_darks_and_pairs_once(train, announcement):
+    train(90, fel_start=91 if announcement == 90 else None)
+    train(92, first=40, second=60, fel_start=91 if announcement == 92 else None)
+    train(93, first=50, second=70)
+    assert train(91, run=2, fel_start=91) is None
+    assert train(91, proposal=42, fel_start=91) is None
+    preshot, _ = train(91, first=30, second=50, fel_start=91)
+    assert preshot.kind == "preshot"
+    for panel in preshot.panels.values():
+        assert panel.dark_train_ids == (90,)
+        np.testing.assert_array_equal(panel.image, 10)
+    assert train(91, fel_start=91) is None
+    assert train(92) is None
+    shot, fit = train(94, first=45, second=65, dipole_start=94)
+    assert shot.panels["VAREX1"].dark_train_ids == (90, 92, 93)
+    assert (fit.preshot_id, fit.shot_id) == (91, 94)
+
+
+def test_late_preshot_expires_at_next_exposure_or_new_acquisition(train):
+    train(100, fel_start=101)
+    train(102)
+    train(103, dipole_start=103)
+    assert train(101, fel_start=101) is None
+    train(104, fel_start=105)
+    train(106)
+    train(107, new_acquisition=True)
+    assert train(105, fel_start=105) is None
+    train(108, fel_start=109, dipole_start=109)
+    train(110)
+    assert train(109, fel_start=109) is None

@@ -277,41 +277,50 @@ def test_varex_direct_shutter_wins_over_conflicting_switch(stages, direct):
         assert tuple(image.attrs["dark_train_ids"]) == (start,)
 
 
-def test_varex_trigger_status_and_live_ppu_guards(stages):
+def test_live_triggers_follow_only_the_master_timers(stages):
     status = PREFIX + "triggerStatus"
+    fel = "view#triggerFEL"
+    shot = "view#triggerDipole"
     sequences = count()
     send = stages(
         HED_CONTEXT.read_text(),
         parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
-        subscriptions=(status,),
+        subscriptions=(status, fel, shot),
     )
 
-    def train(tid, *, master=0, ppu=0, count=1, dipole=0, recording=True):
-        controls = event(tid, live=True)
-        controls[f"karabo#{MASTER_PPU}"] = master
-        controls[f"karabo#{FEL_TRIGGER}"] = ppu
-        controls[f"karabo#{FEL_TRAINS}"] = count
-        controls[f"karabo#{PROPOSAL_NUMBER}"] = 9316
-        if recording:
-            controls[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
-        if dipole is None:
-            del controls[f"karabo#{DIPOLE_TRIGGER}"]
-        else:
+    def train(tid, *, master=None, ppu=0, dipole=None):
+        controls = {
+            f"karabo#{RUN_NUMBER}": 7,
+            f"karabo#{PROPOSAL_NUMBER}": 9316,
+            f"karabo#{DAQ_STATE}": "ACQUIRING",
+            f"karabo#{FEL_TRIGGER}": ppu,
+            f"karabo#{FEL_TRAINS}": 1,
+        }
+        if master is not None:
+            controls[f"karabo#{MASTER_PPU}"] = master
+        if dipole is not None:
             controls[f"karabo#{DIPOLE_TRIGGER}"] = dipole
-        # Metro still assigns consecutive sequence IDs across train gaps.
         seq = next(sequences)
-        return send(seq % 2, tid, seq, controls)[status]
+        return send(seq % 2, tid, seq, controls)
 
-    assert "No preshot" in train(100, ppu=100, count=2)
-    assert "No preshot" in train(101, ppu=101, dipole=None)
-    assert "No preshot" in train(102, ppu=102, master=103)
-    assert "captured preshot 103 (master timer)" in train(103)
-    assert "DAQ not acquiring" in train(104, ppu=104, recording=False)
-    train(105, master=106, ppu=106)
-    assert "Missed preshot 106 (train gap 105 to 107)" in train(107, master=106)
-    captured = "Run 7 captured preshot 108 (PPU fallback)"
-    assert captured in train(108, master=106, ppu=108)
-    assert captured in train(109, master=106, ppu=109, dipole=109)
+    for tid, master in [(100, None), (101, 99)]:
+        out = train(tid, master=master, ppu=tid, dipole=0)
+        assert fel not in out and shot not in out
+        assert "No preshot" in out[status]
+
+    out = train(102, master=102)
+    assert out[fel] == 102 and shot not in out
+    assert "captured preshot 102" in out[status]
+    out = train(103, dipole=103)
+    assert out[shot] == 103 and fel not in out
+    assert "captured shot 103" in out[status]
+    out = train(104, master=104, dipole=104)
+    assert "captured shot 104" in out[status]
+    assert "captured preshot 102" in out[status]
+
+    train(105, master=106)
+    assert "captured preshot 106" in train(106)[status]
+    assert "Missed preshot 107 (train gap 106 to 108)" in train(108, master=107)[status]
 
 
 @pytest.fixture
@@ -488,9 +497,8 @@ def test_replay_integrates_and_pairs_two_distributed_exposures(
     assert "No fitted preshot" in out["view#info/VISAR"]
 
 
-@pytest.mark.parametrize("master", ["current", "missing", "stale"])
 def test_live_integration_leaves_other_trains_free_and_preserves_runs(
-    stages, small_geometry, monkeypatch, master
+    stages, small_geometry, monkeypatch
 ):
     geometry, _, _ = small_geometry
     started, release = Event(), Event()
@@ -537,12 +545,6 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
             f"karabo#{DIPOLE_ENERGY}": tid,
         }
         controls.update(event(tid, live=True, run=run, **inputs))
-        if inputs.get("preshot") or inputs.get("shot"):
-            controls[f"karabo#{FEL_TRIGGER}"] = tid
-        if master == "missing":
-            del controls[f"karabo#{MASTER_PPU}"]
-        elif master == "stale":
-            controls[f"karabo#{MASTER_PPU}"] = 49
         out = send(tid % 2, tid, tid - 50, controls)
         assert out.pop("view#dipoleEnergy") == tid
         out.pop("view#DAMNIT/status", None)
@@ -797,3 +799,54 @@ def test_early_camera_frames_require_their_own_trigger_and_run(stages):
     ambiguous = train(307, 300, 51)
     assert "VISAR_2w ambiguous" in ambiguous[summary]
     assert shot not in ambiguous
+
+
+def test_live_preshot_arriving_after_later_panel_train(stages):
+    trigger = 2827695939
+    status = PREFIX + "triggerStatus"
+    preshot = PREFIX + "preshot/"
+    published = []
+
+    def collect(self, observations, cancelled, shutdown):
+        for kind, value in observations:
+            if kind == "xrd":
+                result, _ = value
+                published.append((self.proposal, self.run, result.train_id))
+
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={
+            "visar_calibration_file": "",
+            "varex_calibration_file": "",
+            "DAMNIT/enabled": True,
+        },
+        patch=("dipole_views.damnit._Writer.publish", collect),
+        subscriptions=(status, "view#triggerFEL", preshot + "varex1"),
+    )
+
+    def train(offset, value):
+        tid = trigger + offset
+        pixels = np.full((4, 4), value, dtype=np.uint16)
+        data = event(tid, live=True, run=113, panel1=pixels, panel2=pixels)
+        data[f"karabo#{MASTER_PPU}"] = trigger
+        data[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
+        data[f"karabo#{PROPOSAL_NUMBER}"] = 9316
+        return send(tid % 2, tid, -1, data)
+
+    train(-1, 10)
+    train(1, 40)
+    out = train(0, 60)
+    assert out["view#triggerFEL"] == trigger
+    assert f"captured preshot {trigger}" in out[status]
+    images = []
+    deadline = monotonic() + 3
+    for offset in count(2):
+        if preshot + "varex1" in out:
+            images.append(out[preshot + "varex1"])
+        if published or monotonic() >= deadline:
+            break
+        out = train(offset, 10)
+    assert published == [(9316, 113, trigger)]
+    (image,) = images
+    np.testing.assert_array_equal(image, [[50]])
+    assert tuple(image.attrs["dark_train_ids"]) == (trigger - 1,)

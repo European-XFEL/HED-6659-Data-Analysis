@@ -752,11 +752,11 @@ class VISARShotViews(ViewGroup):
             return html
 
 
-def trigger_views():
+def trigger_views(*, fel_trigger=FEL_TRIGGER):
     """Expose the physical triggers and DiPOLE readbacks in Metro."""
 
     @View.Scalar(name="triggerFEL")
-    def ppu_trigger(sequence_start: FEL_TRIGGER, tid: "internal#train_id"):
+    def ppu_trigger(sequence_start: fel_trigger, tid: "internal#train_id"):
         if sequence_start == tid:
             return int(tid)
 

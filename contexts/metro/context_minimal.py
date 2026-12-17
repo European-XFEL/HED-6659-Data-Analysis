@@ -25,7 +25,7 @@ from dipole_views.visar import (
 parameters(
     varex_offset=0,
     visar_offset=1,
-    visar_calibration_file="/gpfs/exfel/u/usr/HED/202601/p009316/Software/EuXFEL-HED-VISAR-main/visar_calibration_values_p9316.toml",
+    visar_calibration_file="/gpfs/exfel/exp/HED/202601/p009316/usr/Software/EuXFEL-HED-VISAR-main/visar_calibration_values_p9316.toml",
 )
 
 DIPOLE = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"

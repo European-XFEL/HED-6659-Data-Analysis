@@ -1,6 +1,7 @@
 """Running panel darks and run-local fitted references for the VAREX stream."""
 
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -93,6 +94,7 @@ class XRDStream:
         self.pairing = PreshotFit()
         self._shots = set()
         self._preshots = set()
+        self._late_preshot = None
         self._ppu_sequences = {}
 
     def capture(
@@ -111,10 +113,24 @@ class XRDStream:
         shutter_open=None,
         sample="-",
     ):
-        """Snapshot a trigger and its preceding dark correction on the ordered stream."""
+        """Snapshot a trigger and its preceding dark correction."""
         tid = int(train_id)
-        if self.last_train_id is not None and tid <= self.last_train_id:
-            return None
+        frames = {"VAREX1": panel1, "VAREX2": panel2}
+        previous = self.last_train_id
+        if previous is not None and tid <= previous:
+            if (
+                self._late_preshot is None
+                or tid != self._late_preshot[0]
+                or dipole_start == tid
+                or not run_number
+                or run_number != self.run_number
+                or (proposal is not None and proposal != self.proposal)
+                or new_acquisition
+            ):
+                return None
+            _, darks = self._late_preshot
+            self._late_preshot = None
+            return self._exposure(tid, "preshot", sample, frames, darks)
         if proposal and proposal != self.proposal:
             if self.proposal:
                 self.reset()
@@ -124,14 +140,23 @@ class XRDStream:
             run_number = int(run_number) if run_number > 0 else None
             if new_acquisition or run_number != self.run_number:
                 self._start_run(run_number)
+                previous = None
 
-        # Master timers can announce a trigger before its physical train.
-        for pending, start in (
-            (self._shots, dipole_start),
-            (self._preshots, fel_start),
-        ):
-            if start is not None and int(start) >= tid:
-                pending.add(int(start))
+        # Include announcements first seen on the train that crosses a gap.
+        if dipole_start is not None:
+            self._shots.add(int(dipole_start))
+        if fel_start is not None:
+            self._preshots.add(int(fel_start))
+        if previous is not None and tid > previous + 1:
+            # A later train reached reduce first. Preserve the preceding darks
+            # for the latest skipped preshot before updating them in place.
+            missed = max(
+                (t for t in self._preshots - self._shots if previous < t < tid),
+                default=None,
+            )
+            if missed is not None:
+                self._late_preshot = (missed, deepcopy(self.darks))
+        for pending in (self._shots, self._preshots):
             pending.difference_update([t for t in pending if t < tid])
 
         if ppu_start is not None:
@@ -146,7 +171,6 @@ class XRDStream:
             start: end for start, end in self._ppu_sequences.items() if end >= tid
         }
 
-        frames = {"VAREX1": panel1, "VAREX2": panel2}
         if tid in self._shots:
             kind = "shot"
         elif tid in self._preshots:
@@ -158,11 +182,14 @@ class XRDStream:
                     self.darks[name].add(tid, frame, self.dark_alpha)
             return None
 
+        # Never insert a late preshot after a newer exposure was queued.
+        self._late_preshot = None
         if run_number is None:
             return None
-        panels = {
-            name: self.darks[name].correct(frame) for name, frame in frames.items()
-        }
+        return self._exposure(tid, kind, sample, frames, self.darks)
+
+    def _exposure(self, tid, kind, sample, frames, darks):
+        panels = {name: darks[name].correct(frame) for name, frame in frames.items()}
         return CapturedExposure(
             self.proposal,
             self.run_number,

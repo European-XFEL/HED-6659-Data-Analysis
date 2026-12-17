@@ -202,6 +202,7 @@ class VAREX(ViewGroup):
         self.replay_run = replay_run
         self.proposal = proposal
         self.last_replay_sequence = None
+        self.last_daq = None
         self.preshot_status = "No preshot observed"
         self.shot_status = "No shot observed"
         self.calibration_file = calibration_file
@@ -273,25 +274,16 @@ class VAREX(ViewGroup):
                     self.shot_status = "No shot observed"
         if (timeout or {}).get("Metro/transferTimeout") == "pool":
             return None
-        if early and fel_start != tid and ppu_start != tid:
+        if early and fel_start != tid:
             # Do not advance past T or use its following frame as a prior dark.
             self.shot_status = f"Waiting for shot {dipole_start} (received {tid} first)"
             return None
         run = self.replay_run if self.replay_run is not None else run_number
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
+        if daq_snapshot is not None:
+            self.last_daq = daq_snapshot
         acquisition = daq_snapshot.acquisition if daq_snapshot else None
         previous = self.stream.last_train_id
-        # The PPU also fires on DiPOLE shots and multi-train sequences.
-        # Only substitute a single FEL start on its exact live train.
-        ppu_candidate = (
-            self.replay_run is None
-            and ppu_count == 1
-            and ppu_start is not None
-            and dipole_start is not None
-            and dipole_start != ppu_start
-            and (fel_start is None or fel_start < ppu_start)
-        )
-        use_ppu = ppu_candidate and ppu_start == tid and acquisition is not None
         exposure = self.stream.capture(
             run,
             int(tid),
@@ -300,7 +292,8 @@ class VAREX(ViewGroup):
             panel1=panel1,
             panel2=panel2,
             dipole_start=dipole_start,
-            fel_start=ppu_start if use_ppu else fel_start,
+            fel_start=fel_start,
+            # The downstream PPU sequence only excludes exposed frames from darks.
             ppu_start=ppu_start,
             ppu_count=ppu_count,
             shutter_open=_varex_shutter_open(shutter, shutter_bits),
@@ -311,8 +304,14 @@ class VAREX(ViewGroup):
                 f"Run {run} captured shot {tid} · {_panel_status(exposure)}"
             )
         elif exposure is not None and exposure.kind == "preshot":
-            source = "PPU fallback" if use_ppu else "master timer"
-            self.preshot_status = f"Run {run} captured preshot {tid} ({source})"
+            self.preshot_status = (
+                f"Run {run} captured preshot {tid} · {_panel_status(exposure)}"
+            )
+            if previous is not None and tid < previous:
+                # DAQ ignores out-of-order events. The publisher checks the
+                # proposal, run and first train against this acquisition.
+                daq_snapshot = self.last_daq
+                self.preshot_status += f" · arrived after train {previous}"
         elif exposure is None and (previous is None or previous < tid):
             if dipole_start == tid:
                 self.shot_status = f"Skipped shot {tid} (no run number)"
@@ -324,17 +323,16 @@ class VAREX(ViewGroup):
                 self.shot_status = (
                     f"Missed shot {dipole_start} (train gap {previous} to {tid})"
                 )
-            expected = ppu_start if ppu_candidate else fel_start
-            if expected == tid and dipole_start != tid:
-                reason = "no run number" if not run else "DAQ not acquiring"
-                self.preshot_status = f"Skipped preshot {tid} ({reason})"
+            if fel_start == tid and dipole_start != tid:
+                self.preshot_status = f"Skipped preshot {tid} (no run number)"
             elif (
                 previous is not None
-                and expected is not None
-                and previous < expected < tid
+                and fel_start is not None
+                and previous < fel_start < tid
+                and fel_start != dipole_start
             ):
                 self.preshot_status = (
-                    f"Missed preshot {expected} (train gap {previous} to {tid})"
+                    f"Missed preshot {fel_start} (train gap {previous} to {tid})"
                 )
 
         if self.replay_run is not None:
@@ -371,16 +369,13 @@ class VAREX(ViewGroup):
         tid: "internal#train_id",
         _event: "VAREX/event" = None,
         run: RUN_NUMBER = None,
-        master: MASTER_PPU = None,
-        ppu: FEL_TRIGGER = None,
-        count: FEL_TRAINS = None,
+        ppu: MASTER_PPU = None,
         dipole: DIPOLE_TRIGGER = None,
     ):
         if self.replay_run is not None:
             run = self.replay_run
         return (
-            f"Run {run} · train {tid} · DiPOLE {dipole}<br>"
-            f"Master PPU {master} · PPU {ppu} · train count {count}<br>"
+            f"Run {run} · train {tid} · Master PPU {ppu} · DiPOLE {dipole}<br>"
             f"{self.preshot_status}<br>{self.shot_status}"
         )
 
