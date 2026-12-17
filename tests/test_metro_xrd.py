@@ -320,7 +320,9 @@ def test_live_triggers_follow_only_the_master_timers(stages):
 
     train(105, master=106)
     assert "captured preshot 106" in train(106)[status]
-    assert "Missed preshot 107 (train gap 106 to 108)" in train(108, master=107)[status]
+    gap = train(108, master=107)[status]
+    assert "Waiting for preshot 107 (train gap 106 to 108)" in gap
+    assert "Missed preshot 107" in train(109, dipole=109)[status]
 
 
 @pytest.fixture
@@ -682,7 +684,7 @@ def test_live_patient_camera_train_can_overtake_dipole_trigger(stages, arm2_offs
 
 
 def test_live_results_survive_dropped_publication_trains(stages, monkeypatch):
-    from dipole_analysis.xrd.stream import XRDStream
+    from dipole_views.xrd_stream import XRDStream
 
     started, release = Event(), Event()
     analyze = XRDStream.analyze
@@ -692,7 +694,6 @@ def test_live_results_survive_dropped_publication_trains(stages, monkeypatch):
         assert release.wait(5)
         return analyze(self, capture)
 
-    monkeypatch.setattr(XRDStream, "analyze", wait_for_drop)
     check_arrival = ReduceContext.is_event_in_time
 
     def delay_reduce(self, data, late_key, early_key):
@@ -706,6 +707,7 @@ def test_live_results_survive_dropped_publication_trains(stages, monkeypatch):
         HED_CONTEXT.read_text(),
         parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
         subscriptions=(visar, xrd),
+        patch=("dipole_views.xrd_stream.XRDStream.analyze", wait_for_drop),
     )
 
     def train(tid, state="done"):
@@ -801,8 +803,20 @@ def test_early_camera_frames_require_their_own_trigger_and_run(stages):
     assert shot not in ambiguous
 
 
-def test_live_preshot_arriving_after_later_panel_train(stages):
-    trigger = 2827695939
+@pytest.mark.parametrize(
+    "run, trigger, first, ahead",
+    [(113, 2827695939, -1, 1), (122, 2827718448, -8, 12)],
+)
+def test_live_preshot_arriving_after_later_panel_train(
+    stages, monkeypatch, run, trigger, first, ahead
+):
+    from dipole_views.xrd_stream import XRDStream
+
+    # A context reload must replace the worker's previous capture logic.
+    def stale_capture(*args, **kwargs):
+        pytest.fail("Metro reused the previous context's XRDStream")
+
+    monkeypatch.setattr(XRDStream, "capture", stale_capture)
     status = PREFIX + "triggerStatus"
     preshot = PREFIX + "preshot/"
     published = []
@@ -827,26 +841,32 @@ def test_live_preshot_arriving_after_later_panel_train(stages):
     def train(offset, value):
         tid = trigger + offset
         pixels = np.full((4, 4), value, dtype=np.uint16)
-        data = event(tid, live=True, run=113, panel1=pixels, panel2=pixels)
+        data = event(tid, live=True, run=run, panel1=pixels, panel2=pixels)
         data[f"karabo#{MASTER_PPU}"] = trigger
         data[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
         data[f"karabo#{PROPOSAL_NUMBER}"] = 9316
         return send(tid % 2, tid, -1, data)
 
-    train(-1, 10)
-    train(1, 40)
+    train(first, 10)
+    gap = train(ahead, 40)[status]
+    assert f"Waiting for preshot {trigger}" in gap
+    assert "Late preshots recovered since reload · 0" in gap
+    for offset in range(first + 1, 0):
+        train(offset, 10)
     out = train(0, 60)
     assert out["view#triggerFEL"] == trigger
     assert f"captured preshot {trigger}" in out[status]
+    assert f"arrived after train {trigger + ahead}" in out[status]
+    assert "Late preshots recovered since reload · 1" in out[status]
     images = []
     deadline = monotonic() + 3
-    for offset in count(2):
+    for offset in count(ahead + 1):
         if preshot + "varex1" in out:
             images.append(out[preshot + "varex1"])
         if published or monotonic() >= deadline:
             break
         out = train(offset, 10)
-    assert published == [(9316, 113, trigger)]
+    assert published == [(9316, run, trigger)]
     (image,) = images
     np.testing.assert_array_equal(image, [[50]])
-    assert tuple(image.attrs["dark_train_ids"]) == (trigger - 1,)
+    assert tuple(image.attrs["dark_train_ids"]) == (trigger + first,)

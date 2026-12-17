@@ -203,6 +203,7 @@ class VAREX(ViewGroup):
         self.proposal = proposal
         self.last_replay_sequence = None
         self.last_daq = None
+        self.late_preshots = 0
         self.preshot_status = "No preshot observed"
         self.shot_status = "No shot observed"
         self.calibration_file = calibration_file
@@ -228,7 +229,9 @@ class VAREX(ViewGroup):
 
     @cached_property
     def stream(self):
-        from dipole_analysis.xrd.stream import XRDStream
+        # Only workers have the analysis dependencies. Keep the stream local
+        # so a context reload also replaces the train selection code.
+        from .xrd_stream import XRDStream
 
         return XRDStream(self.calibration_file, proposal=self.proposal)
 
@@ -284,6 +287,7 @@ class VAREX(ViewGroup):
             self.last_daq = daq_snapshot
         acquisition = daq_snapshot.acquisition if daq_snapshot else None
         previous = self.stream.last_train_id
+        waiting = self.stream.waiting_for_preshot
         exposure = self.stream.capture(
             run,
             int(tid),
@@ -299,6 +303,11 @@ class VAREX(ViewGroup):
             shutter_open=_varex_shutter_open(shutter, shutter_bits),
             sample="-" if sample is None else _text(sample),
         )
+        pending_preshot = self.stream.waiting_for_preshot
+        if waiting is not None and pending_preshot is None and tid != waiting:
+            self.preshot_status = (
+                f"Missed preshot {waiting} (no match before train {tid})"
+            )
         if exposure is not None and exposure.kind == "shot":
             self.shot_status = (
                 f"Run {run} captured shot {tid} · {_panel_status(exposure)}"
@@ -311,7 +320,13 @@ class VAREX(ViewGroup):
                 # DAQ ignores out-of-order events. The publisher checks the
                 # proposal, run and first train against this acquisition.
                 daq_snapshot = self.last_daq
+                self.late_preshots += 1
                 self.preshot_status += f" · arrived after train {previous}"
+        elif waiting is not None and tid == waiting:
+            self.preshot_status = (
+                f"Rejected late preshot {tid} · run {run} · proposal {proposal_number}"
+                f" · DiPOLE {dipole_start}"
+            )
         elif exposure is None and (previous is None or previous < tid):
             if dipole_start == tid:
                 self.shot_status = f"Skipped shot {tid} (no run number)"
@@ -325,14 +340,10 @@ class VAREX(ViewGroup):
                 )
             if fel_start == tid and dipole_start != tid:
                 self.preshot_status = f"Skipped preshot {tid} (no run number)"
-            elif (
-                previous is not None
-                and fel_start is not None
-                and previous < fel_start < tid
-                and fel_start != dipole_start
-            ):
+            elif pending_preshot is not None and pending_preshot != waiting:
                 self.preshot_status = (
-                    f"Missed preshot {fel_start} (train gap {previous} to {tid})"
+                    f"Waiting for preshot {pending_preshot}"
+                    f" (train gap {previous} to {tid})"
                 )
 
         if self.replay_run is not None:
@@ -376,7 +387,8 @@ class VAREX(ViewGroup):
             run = self.replay_run
         return (
             f"Run {run} · train {tid} · Master PPU {ppu} · DiPOLE {dipole}<br>"
-            f"{self.preshot_status}<br>{self.shot_status}"
+            f"{self.preshot_status}<br>{self.shot_status}<br>"
+            f"Late preshots recovered since reload · {self.late_preshots}"
         )
 
     @View.Scalar_Reduce(name="VAREX/darkStatus", skip_empty=False)

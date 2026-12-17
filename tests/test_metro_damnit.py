@@ -376,13 +376,11 @@ def test_pending_writes_follow_original_acquisition_unless_disabled(
 def test_late_camera_and_varex_cells_keep_capture_run(
     stages, monkeypatch, proposal_db, next_controls
 ):
-    from dipole_analysis.xrd.stream import XRDStream
     from tests.test_metro_xrd import HED_CONTEXT, event
 
     database = proposal_db(9876)
     release = Event()
     camera_started = Event()
-    analyze = XRDStream.analyze
     eligible = _Writer._eligible
 
     def wait_for_camera(self, cells):
@@ -395,7 +393,6 @@ def test_late_camera_and_varex_cells_keep_capture_run(
         assert release.wait(5)
         return analyze(self, exposure)
 
-    monkeypatch.setattr(XRDStream, "analyze", wait_for_varex)
     stored = {}
 
     def receive(directory, proposal, run, path):
@@ -414,6 +411,11 @@ def test_late_camera_and_varex_cells_keep_capture_run(
         patch=("dipole_views.damnit._Writer._eligible", wait_for_camera),
         subscriptions=(status,),
     )
+    # Stage construction reloads context-local modules.
+    from dipole_views.xrd_stream import XRDStream
+
+    analyze = XRDStream.analyze
+    monkeypatch.setattr(XRDStream, "analyze", wait_for_varex)
     pixels = np.arange(64, dtype=np.uint16).reshape(8, 8)
     dark = np.ones_like(pixels)
     source, key = VISAR_DEVICES["VISAR_1w"]["detector"]

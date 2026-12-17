@@ -28,6 +28,9 @@ VAREX/triggerStatus for both timers and the last capture decisions.
 If a later train arrives first, VAREX keeps the preceding darks for the
 announced preshot until it arrives, another exposure or a new acquisition.
 Only the panels tagged with the preshot train ID are used.
+The "Late preshots recovered since reload" count in VAREX/triggerStatus
+increases when those panels arrive after a later train. A pending preshot
+is reported as missed when its matching window closes.
 
 Metro can deliver the streak frames at trigger +1 before the trigger itself,
 even with PATIENT matching. The live context keeps these frames for the

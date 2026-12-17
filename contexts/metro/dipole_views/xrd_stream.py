@@ -1,4 +1,4 @@
-"""Running panel darks and run-local fitted references for the VAREX stream."""
+"""Worker-only VAREX stream. Metro reloads train ordering with the context."""
 
 from collections import deque
 from copy import deepcopy
@@ -8,9 +8,9 @@ from functools import cached_property
 import cv2
 import numpy as np
 
-from .result import PanelFrame, XRDResult
-from .shock_fraction import PreshotFit
-from .varex import XRDGeometry
+from dipole_analysis.xrd.result import PanelFrame, XRDResult
+from dipole_analysis.xrd.shock_fraction import PreshotFit
+from dipole_analysis.xrd.varex import XRDGeometry
 
 
 class _PanelDark:
@@ -96,6 +96,11 @@ class XRDStream:
         self._preshots = set()
         self._late_preshot = None
         self._ppu_sequences = {}
+
+    @property
+    def waiting_for_preshot(self):
+        """Train whose preceding darks are still available for late capture."""
+        return self._late_preshot[0] if self._late_preshot is not None else None
 
     def capture(
         self,

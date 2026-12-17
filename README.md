@@ -102,6 +102,12 @@ two VISAR cameras and two VAREX panels. Set the calibration TOML paths,
 train offsets, sample property and DA routes at startup. Relative TOML paths
 start in the context directory. Copy those files too or update their paths.
 
+Reloading the same context picks up the VAREX train selection code in
+`dipole_views/xrd_stream.py`. Check `VAREX/triggerStatus` for the late
+preshot count since reload. A gap stays pending until the matching train
+arrives, a newer exposure is captured or a new acquisition begins. Changes
+to the installed `dipole_analysis` library still require fresh workers.
+
 For the earlier 6659 or 11658 configurations, pass
 [context_6659_11658.py](contexts/metro/context_6659_11658.py) to
 `extra-metropc-run`. Set
