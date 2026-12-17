@@ -721,6 +721,8 @@ def test_live_results_survive_dropped_publication_trains(stages, monkeypatch):
     try:
         assert train(100) == {}
         assert started.wait(5)
+        # Deliver an empty camera train while the VAREX result is still held.
+        assert train(101) == {}
     finally:
         release.set()
     assert train(104, "dropped_overdue_pool") == {}
@@ -791,6 +793,7 @@ def test_early_camera_frames_require_their_own_trigger_and_run(stages):
 
     train(201, 200, 50, frame=True)
     train(200, 200, 51)
+    train(201, 200, 51)
     changed = train(207, 200, 51)
     assert "VISAR_2w missing" in changed[summary]
     assert shot not in changed
@@ -801,6 +804,13 @@ def test_early_camera_frames_require_their_own_trigger_and_run(stages):
     ambiguous = train(307, 300, 51)
     assert "VISAR_2w ambiguous" in ambiguous[summary]
     assert shot not in ambiguous
+
+    # T+20 must not expire T+1 even if T itself arrives after both.
+    train(401, 400, 51, frame=True)
+    train(420, 400, 51, frame=True)
+    train(402, 400, 51)
+    train(400, 400, 51)
+    assert train(405, 400, 51)[shot].attrs["recorded_train_id"] == 401
 
 
 @pytest.mark.parametrize(
@@ -870,3 +880,107 @@ def test_live_preshot_arriving_after_later_panel_train(
     (image,) = images
     np.testing.assert_array_equal(image, [[50]])
     assert tuple(image.attrs["dark_train_ids"]) == (trigger + first,)
+
+
+@pytest.mark.parametrize(
+    "run, trigger, ahead",
+    [
+        (126, 2827724940, (20, 20)),
+        (135, 2827747320, (2,)),
+        (135, 2827747320, (2, 3, 4, 5, 6)),
+        (137, 2827749980, (20, 2, 5, 9)),
+    ],
+)
+def test_live_trains_overtaking_the_offset_cameras(stages, run, trigger, ahead):
+    # Runs 126–128 had HAM at T and T+20. The other cameras tagged T+1.
+    # Even a train with no camera data can finish before KEPLER1 correction.
+    summary = "view#VISAR/shotSummary"
+    published = []
+    submitted = Event()
+
+    def collect(self, observations, cancelled, shutdown):
+        for kind, shot in observations:
+            if kind == "shot":
+                published.append(
+                    (self.proposal, self.run, shot.trigger_id, set(shot.frames))
+                )
+                submitted.set()
+
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={
+            "visar_calibration_file": "",
+            "varex_calibration_file": "",
+            "DAMNIT/enabled": True,
+        },
+        patch=("dipole_views.damnit._Writer.publish", collect),
+        subscriptions=(summary, *(f"view#{name}/shot" for name in CAMERAS)),
+    )
+
+    def train(offset, *cameras):
+        tid = trigger + offset
+        data = event(tid, live=True, run=run)
+        data[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
+        data[f"karabo#{PROPOSAL_NUMBER}"] = 9316
+        data[f"karabo#{DIPOLE_TRIGGER}"] = trigger
+        data[f"karabo#{DIPOLE_ENERGY}"] = 21.9 if offset == 0 else 0
+        for camera in cameras:
+            source, key = VISAR_DEVICES[camera]["detector"]
+            path = f"karabo#{source.replace(':daqOutput', ':output')}[{key}]"
+            data[path] = np.full((8, 8), 10 + offset, dtype=np.uint16)
+        return send(tid % 2, tid, -1, data)
+
+    assert train(0, "VISAR_2w") == {}
+    for offset in ahead:
+        cameras = ("VISAR_2w",) if offset == 20 else ()
+        assert train(offset, *cameras) == {}
+    out = train(1, "KEPLER1", "VISAR_1w")
+    if 5 not in ahead:
+        assert out == {}
+        out = train(5)
+    assert "missing" not in out[summary]
+    assert f"Late train {trigger + 1}" in out[summary]
+    for name in CAMERAS:
+        image = out[f"view#{name}/shot"]
+        offset = 0 if name == "VISAR_2w" else 1
+        assert image.attrs["recorded_train_id"] == trigger + offset
+        assert image.attrs["dipole_energy_j"] == 21.9
+    assert train(21, "KEPLER1", "VISAR_1w") == {}
+    assert submitted.wait(3)
+    assert published == [(9316, run, trigger, set(CAMERAS))]
+
+
+def test_deferred_ham_does_not_replace_missing_frames_or_cross_runs(stages):
+    summary = "view#VISAR/shotSummary"
+    shot = "view#VISAR_2w/shot"
+    source, key = VISAR_DEVICES["VISAR_2w"]["detector"]
+    path = f"karabo#{source.replace(':daqOutput', ':output')}[{key}]"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=(summary, shot),
+    )
+
+    def train(tid, trigger, run, ham=False):
+        data = event(tid, live=True, run=run)
+        data[f"karabo#{DIPOLE_TRIGGER}"] = trigger
+        if ham:
+            data[path] = np.ones((8, 8), dtype=np.uint16)
+        return send(tid % 2, tid, -1, data)
+
+    assert train(100, 100, 126, ham=True) == {}
+    assert train(120, 100, 126, ham=True) == {}
+    missing = train(121, 100, 126)
+    assert "Train 101 did not arrive" in missing[summary]
+    assert "KEPLER1 missing" in missing[summary]
+    assert "VISAR_1w missing" in missing[summary]
+    assert missing[shot].attrs["recorded_train_id"] == 100
+
+    assert train(200, 200, 126, ham=True) == {}
+    assert train(220, 200, 126, ham=True) == {}
+    assert train(221, 221, 127) == {}
+    assert train(222, 221, 127) == {}
+    changed = train(226, 221, 127)
+    assert "Train 222 had no streak frames" in changed[summary]
+    assert "VISAR_2w missing" in changed[summary]
+    assert shot not in changed

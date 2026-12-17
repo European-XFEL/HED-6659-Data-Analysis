@@ -27,6 +27,7 @@ EXTRA_BUNCHES = "APP_DIPOLE/MDL/DIPOLE_TIMING.addNbBunches"
 BUNCH_RATE = "APP_DIPOLE/MDL/DIPOLE_TIMING.accRepRate"
 SHUTTER = "HED_HPLAS_HET/SHUTTER/DIPOLE_PPU.isOpened"
 SHUTTER_BITS = "HED_HPLAS_HET/SWITCH/DIPOLE_PPU_OPEN.hardwareStatusBitField"
+STREAK_PERIOD_TRAINS = 20
 SWEEP_SPEED = {1: 50, 2: 20, 3: 10, 4: 5, 5: 1, 6: 100}
 BUNCH_SPACING_NS = {"4.5 MHz": 2.215385e-07 * 1e9, "2.25 MHz": 4.430769e-07 * 1e9}
 
@@ -386,6 +387,7 @@ class VISARShotViews(ViewGroup):
         sample_source,
         replay_run=None,
         replay=False,
+        reorder_streaks=False,
     ):
         self.cameras = cameras
         self.windows = windows
@@ -396,6 +398,10 @@ class VISARShotViews(ViewGroup):
         self.last_train_id = None
         self.last_sequence_id = None
         self.early_frames = None
+        self.reorder_streaks = reorder_streaks
+        self.streak_buffer = {}
+        self.offset_train = None
+        self.offset_status = None
         self.pending_shots = ()
         self.stream = None
         self.profile_streams = {}
@@ -523,7 +529,6 @@ class VISARShotViews(ViewGroup):
         rewind = self.last_train_id is not None and tid < self.last_train_id
         if tid == self.last_train_id or (rewind and not self.replay):
             return None
-        self.last_train_id = tid
         run_id = None if run_id is None else int(run_id)
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
         acquisition = daq_snapshot.acquisition if daq_snapshot else None
@@ -532,6 +537,10 @@ class VISARShotViews(ViewGroup):
             self.early_frames = None
         if self.stream is None or run_id != self.run_id or rewind or new_acquisition:
             self.run_id = run_id
+            self.last_train_id = None
+            self.streak_buffer.clear()
+            self.offset_train = None
+            self.offset_status = None
             self.pending_shots = ()
             self.references.clear()
             self.summary = None
@@ -580,10 +589,13 @@ class VISARShotViews(ViewGroup):
         if fel is not None:
             start = int(fel)
             self.fel_sequences[start] = start + max(1, int(fel_trains or 1)) - 1
+        # A streak arriving ahead of earlier trains must not expire their
+        # FEL exposure exclusions before those frames can be classified.
+        through = tid if self.last_train_id is None else self.last_train_id
         self.fel_sequences = {
             start: end
             for start, end in self.fel_sequences.items()
-            if end + self.fel_max_offset >= tid
+            if end + self.fel_max_offset >= through
         }
 
         observations = {}
@@ -616,17 +628,24 @@ class VISARShotViews(ViewGroup):
                     **timing, shutter_open=shutter_open, exposed=exposed
                 ),
             )
-        shots, profile_shots = self._advance(
+        shots, profile_shots = (), {}
+        for train in self._ordered_streaks(
             tid, observations, waveforms, trigger_id, trigger_timing
-        )
-        if self.early_frames is not None:
+        ):
+            more_shots, more_profiles = self._advance(*train)
+            shots += more_shots
+            profile_shots.update(more_profiles)
+            if self.early_frames is None:
+                continue
             early_run, early_tid, early_frames, early_waveforms = self.early_frames
-            if run_id != early_run or tid >= early_tid - 1:
+            if run_id != early_run or self.last_train_id >= early_tid - 1:
                 self.early_frames = None
-            if run_id == early_run and trigger_id == early_tid - 1:
+            if (
+                run_id == early_run
+                and self.last_train_id == trigger_id == early_tid - 1
+            ):
                 # The trigger may follow several other trains in the same
                 # PATIENT batch. Only release the frames on their own trigger.
-                self.last_train_id = early_tid
                 observations = {
                     name.split("/", 1)[0]: FrameEvidence(
                         payload=frame.assign_attrs(
@@ -656,9 +675,79 @@ class VISARShotViews(ViewGroup):
                 "shutter_frames": self.shutter_frames,
             }
 
+    def _ordered_streaks(self, tid, frames, waveforms, trigger_id, timing):
+        train = tid, frames, waveforms, trigger_id, timing
+        if not self.reorder_streaks:
+            yield train
+            return
+
+        # A worker correcting KEPLER1 can finish after several trains without
+        # streak data. Advancing even once past T+1 loses both offset cameras.
+        # Only store VISAR inputs, never the VAREX panels or the whole event.
+        pending = self.streak_buffer
+        pending.setdefault(tid, train)
+        latest = max(pending)
+        while pending:
+            first = min(pending)
+            _, images, _, trigger, _ = pending[first]
+            if self.early_frames is not None:
+                early_run, early_tid, *_ = self.early_frames
+                if (
+                    early_run == self.run_id
+                    and first > early_tid - 1
+                    and latest < early_tid + STREAK_PERIOD_TRAINS
+                    and trigger_id is None
+                ):
+                    return
+            expected = self.offset_train
+            if expected is not None:
+                if first > expected:
+                    # Bound the wait to one camera cycle. This does not change
+                    # the configured range of eligible camera train IDs.
+                    if latest < expected + STREAK_PERIOD_TRAINS and trigger_id is None:
+                        return
+                    self.offset_status = (
+                        expected - 1,
+                        f"Train {expected} did not arrive",
+                    )
+                elif not images:
+                    self.offset_status = (
+                        expected - 1,
+                        f"Train {expected} had no streak frames",
+                    )
+                elif latest > expected:
+                    self.offset_status = (
+                        expected - 1,
+                        f"Late train {expected} recovered",
+                    )
+                self.offset_train = None
+            elif (
+                first == latest
+                and images
+                and trigger is None
+                and self.last_train_id is not None
+                and first > self.last_train_id + 1
+            ):
+                # PATIENT can deliver the next HAM train before the rest of
+                # the current batch. Leave it queued until the gap closes.
+                return
+            yield pending.pop(first)
+            # If T+1 came first, the caller has already released it on T.
+            if (
+                trigger is not None
+                and self.last_train_id == trigger
+                and any(
+                    window.min_offset <= 1 <= window.max_offset
+                    for windows in self.run_windows.values()
+                    for window in windows
+                )
+            ):
+                self.offset_train = trigger + 1
+
     def _advance(self, tid, frames, waveforms, trigger_id=None, trigger_timing=None):
         from dipole_analysis.visar.metro_stream import FrameEvidence
 
+        self.last_train_id = tid
         shots = self.stream.advance(
             tid,
             trigger_id=trigger_id,
@@ -701,7 +790,7 @@ class VISARShotViews(ViewGroup):
             return result["shots"][-1].breakout_ns
 
     @View.Scalar_Reduce(name="VISAR/shotSummary")
-    def shot_summary(result: "VISAR/association"):
+    def shot_summary(self, result: "VISAR/association"):
         rows = []
         for shot in result["shots"]:
             cameras = ", ".join(
@@ -710,6 +799,8 @@ class VISARShotViews(ViewGroup):
             )
             confirmed = ", ".join(f"{time:.3f}" for time in shot.shock_times_ns)
             suffix = f" · confirmed shocks {confirmed} ns" if confirmed else ""
+            if self.offset_status and self.offset_status[0] == shot.trigger_id:
+                suffix += f" · {self.offset_status[1]}"
             rows.append(f"Trigger {shot.trigger_id} · {cameras}{suffix}")
         if rows:
             return "<br>".join(rows)
@@ -832,6 +923,7 @@ def streak_views(
     camera_windows=None,
     sample_source=None,
     profiles=(),
+    reorder_streaks=False,
 ):
     """Install the calibrated streak cameras and shot views for a proposal.
 
@@ -842,6 +934,7 @@ def streak_views(
     frames use pixel coordinates.
     Set `replay` for a single recorded run without a DAQ run number.
     Pass instantiated DiPOLE `profiles` to associate their traces with shots.
+    Set `reorder_streaks` for live camera trains that can overtake a batch.
     """
     if camera_windows is None:
         windows = partial(proposal_windows, proposal)
@@ -876,4 +969,5 @@ def streak_views(
         sample_source=sample_source,
         replay_run=replay_run,
         replay=replay,
+        reorder_streaks=reorder_streaks,
     )

@@ -242,6 +242,9 @@ class DamnitPublisher(ViewGroup):
         self,
         tid: "internal#train_id",
         daq: "DAQ/acquisition" = None,
+        state: DAQ_STATE = None,
+        proposal: PROPOSAL_NUMBER = None,
+        run: RUN_NUMBER = None,
         trigger: DIPOLE_TRIGGER = None,
         energy: DIPOLE_ENERGY = None,
         delay: DIPOLE_DELAY = None,
@@ -257,7 +260,19 @@ class DamnitPublisher(ViewGroup):
         status = self._last_status()
         self._submit_diffraction((diffraction or {}).get("VAREX/event"), daq)
         if daq is None:
-            return status
+            # A later HAM train may already have advanced the DAQ. A delayed
+            # camera result can still belong to the active acquisition. Keep
+            # the run and first-train checks below and never replay a trigger.
+            if (
+                association is None
+                or self.acquisition is None
+                or self.writer is None
+                or recording_run(state, proposal, run) != self.acquisition[:2]
+                or tid < self.acquisition[2]
+            ):
+                return status
+            daq = _Snapshot(self.acquisition, self.writer, self.cancelled)
+            trigger = None
         acquisition = daq.acquisition
         if acquisition is None:
             self.reported_acquisition = None

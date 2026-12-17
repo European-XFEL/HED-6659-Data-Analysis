@@ -32,9 +32,11 @@ The "Late preshots recovered since reload" count in VAREX/triggerStatus
 increases when those panels arrive after a later train. A pending preshot
 is reported as missed when its matching window closes.
 
-Metro can deliver the streak frames at trigger +1 before the trigger itself,
-even with PATIENT matching. The live context keeps these frames for the
-matching shot and selects the VAREX panels on the trigger train.
+The KEPLER1 and VISAR_1w train at trigger +1 can finish processing after
+later trains. Live VISAR waits up to one camera cycle (20 trains) for it
+without extending the camera matching windows. VISAR/shotSummary reports
+a recovered late train, a train with no streak frames or a train that never
+arrived during the wait. VAREX still selects panels on the trigger train.
 
 Metro/transferStatus counts internal timeouts going into the pool and
 the reducer since context load. transfer_timeout_s defaults to 2 seconds.
@@ -100,6 +102,7 @@ visar = streak_views(
     if visar_calibration_file
     else None,
     channel="daqOutput" if replay else "output",
+    reorder_streaks=not replay,
     replay_run=replay_run if replay else None,
     camera_windows={
         "KEPLER1": [offset_window(*kepler1_offsets)],
