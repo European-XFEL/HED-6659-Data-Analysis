@@ -285,10 +285,11 @@ def test_publisher_submits_context_cells_and_allows_later_processing(
 
 
 @pytest.mark.parametrize("proposal, run", [(9877, 7), (9876, 8), (9876, 7)])
-def test_daq_stop_cancels_pending_writes_and_routes_next_acquisition(
-    stages, monkeypatch, proposal_db, proposal, run
+@pytest.mark.parametrize("disable", [False, True])
+def test_pending_writes_follow_original_acquisition_unless_disabled(
+    stages, monkeypatch, proposal_db, proposal, run, disable
 ):
-    directory = proposal_db(9876)
+    first_directory = directory = proposal_db(9876)
     if proposal != 9876:
         directory = proposal_db(proposal)
     next_daq = daq(proposal, run)
@@ -336,17 +337,106 @@ def test_daq_stop_cancels_pending_writes_and_routes_next_acquisition(
         shot(91, 5, daq())
         assert "Waiting" in shot(92, 6, daq(state="MONITORING"))[status]
         assert shot(89, 7, daq()) == {}
-        assert f"p{proposal:06d} r{run:04d}" in shot(93, 8, next_daq)[status]
+        if disable:
+            send.set_parameters({"DAMNIT/enabled": False})
+            assert shot(93, 8, daq(state="MONITORING")) == {}
+            send.set_parameters({"DAMNIT/enabled": True})
+        assert (
+            f"p{proposal:06d} r{run:04d}"
+            in shot(94, 8 + int(disable), next_daq)[status]
+        )
     finally:
         release.set()
 
     deadline = monotonic() + 8
-    for seq in range(9, 1000):
+    for seq in range(9 + int(disable), 1000):
         output = send(0, 100 + seq, seq, next_daq)
-        if "submitted 3 DAMNIT columns" in output.get(status, ""):
+        if (
+            submissions
+            and submissions[-1][2] == [94]
+            and "submitted 3 DAMNIT columns" in output.get(status, "")
+        ):
             break
         assert monotonic() < deadline, output
         sleep(0.01)
     else:
         pytest.fail("The new acquisition did not submit")
-    assert submissions == [(proposal, run, [93], directory)]
+    expected = (
+        []
+        if disable
+        else [
+            (9876, 7, [90], first_directory),
+            (9876, 7, [90, 91], first_directory),
+        ]
+    )
+    assert submissions == [*expected, (proposal, run, [94], directory)]
+
+
+@pytest.mark.parametrize("next_controls", [daq(state="MONITORING"), daq(9877, 8)])
+def test_late_camera_and_varex_cells_keep_capture_run(
+    stages, monkeypatch, proposal_db, next_controls
+):
+    from dipole_analysis.xrd.stream import XRDStream
+    from tests.test_metro_xrd import HED_CONTEXT, event
+
+    database = proposal_db(9876)
+    release = Event()
+    camera_started = Event()
+    analyze = XRDStream.analyze
+    eligible = _Writer._eligible
+
+    def wait_for_camera(self, cells):
+        if "visar_1w.shot" in cells:
+            camera_started.set()
+            assert release.wait(5)
+        return eligible(self, cells)
+
+    def wait_for_varex(self, exposure):
+        assert release.wait(5)
+        return analyze(self, exposure)
+
+    monkeypatch.setattr(XRDStream, "analyze", wait_for_varex)
+    stored = {}
+
+    def receive(directory, proposal, run, path):
+        assert (directory, proposal, run) == (database, 9876, 7)
+        stored.update(extract_data.load_reduced_data(Path(path)))
+
+    monkeypatch.setattr(extract_data, "notify_new_file", receive)
+    status = "view#DAMNIT/status"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={
+            "visar_calibration_file": "",
+            "varex_calibration_file": "",
+            "DAMNIT/enabled": True,
+        },
+        patch=("dipole_views.damnit._Writer._eligible", wait_for_camera),
+        subscriptions=(status,),
+    )
+    pixels = np.arange(64, dtype=np.uint16).reshape(8, 8)
+    dark = np.ones_like(pixels)
+    source, key = VISAR_DEVICES["VISAR_1w"]["detector"]
+    camera = f"karabo#{source.replace(':daqOutput', ':output')}[{key}]"
+    try:
+        send(0, 99, 0, {**daq(), **event(99, live=True, panel1=dark, panel2=dark)})
+        shot = event(100, live=True, panel1=pixels, panel2=pixels, shot=True)
+        send(1, 100, 1, {**daq(), **shot})
+        send(0, 101, 2, {**daq(), camera: pixels})
+        send(1, 105, 3, daq())
+        assert camera_started.wait(8)
+        send(0, 122, 4, next_controls)
+    finally:
+        release.set()
+
+    deadline = monotonic() + 8
+    for seq in range(5, 1000):
+        out = send(1, 120 + seq, seq, next_controls)
+        if "p009876 · r7: submitted 2 DAMNIT columns" in out.get(status, ""):
+            break
+        assert monotonic() < deadline, stored.keys()
+        sleep(0.01)
+    else:
+        pytest.fail("No completion reported for the original VAREX run")
+    for name in ("visar_1w.shot", "varex.varex1_shot", "varex.varex2_shot"):
+        assert stored[name].value.startswith(b"\x89PNG")

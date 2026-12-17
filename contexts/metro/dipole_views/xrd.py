@@ -279,7 +279,7 @@ class VAREX(ViewGroup):
             return None
         run = self.replay_run if self.replay_run is not None else run_number
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
-        acquisition = daq_snapshot[0] if daq_snapshot else None
+        acquisition = daq_snapshot.acquisition if daq_snapshot else None
         previous = self.stream.last_train_id
         # The PPU also fires on DiPOLE shots and multi-train sequences.
         # Only substitute a single FEL start on its exact live train.
@@ -339,7 +339,7 @@ class VAREX(ViewGroup):
 
         if self.replay_run is not None:
             if exposure is not None:
-                return self.stream.analyze(exposure)
+                return self.stream.analyze(exposure), None
             return None
 
         if exposure is not None:
@@ -351,13 +351,16 @@ class VAREX(ViewGroup):
                 # integration can finish using the old context's own state.
                 finalize(self, self.worker.shutdown, wait=False, cancel_futures=True)
             future = self.worker.submit(self.stream.analyze, exposure)
-            self.pending.append((exposure.run_number, exposure.train_id, future))
+            # The DAQ may have stopped or changed runs by the time this finishes.
+            self.pending.append(
+                (exposure.run_number, exposure.train_id, future, daq_snapshot)
+            )
 
         # A late reducer still receives the exposure but Metro discards its output.
         if not timeout and self.pending and self.pending[0][2].done():
-            run, tid, future = self.pending.popleft()
+            run, tid, future, capture_daq = self.pending.popleft()
             try:
-                return future.result()
+                return future.result(), capture_daq
             except Exception as exc:
                 log.exception("VAREX analysis failed for run %s, train %s", run, tid)
                 return f"Run {run}, train {tid}: {exc}"
@@ -413,7 +416,8 @@ class VAREX(ViewGroup):
     @View.Compute_Reduce(name="VAREX/analysis", hidden=True)
     def measurement(event: "VAREX/event"):
         if not isinstance(event, str):
-            return event
+            analysis, _ = event
+            return analysis
 
     @View.Scalar_Reduce(name="VAREX/analysisError")
     def analysis_error(event: "VAREX/event"):

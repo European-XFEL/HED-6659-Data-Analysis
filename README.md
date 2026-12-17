@@ -97,8 +97,19 @@ Set `DAMNIT/enabled` to true to publish live results. Metro waits for
 `HED_DAQ_DATA/DM/RUN_CONTROL` to report `ACQUIRING` with positive
 `proposalNumber` and `runNumber` values. It finds the proposal's
 `usr/Shared/amore` database, checks its proposal number and submits to the
-DAQ run. Check `DAMNIT/status` for the active run and submission results.
-Publishing is off by default and unavailable in file replay.
+DAQ run. Queued writes and VAREX integrations captured during acquisition can
+finish after the DAQ stops or changes runs. They keep the original proposal
+and run. Keep Metro running with publishing enabled until the results arrive.
+Disabling publishing cancels pending work. Publishing is off by default and
+unavailable in file replay.
+
+Check `DAMNIT/status` for the run and column names in the latest submission.
+The live HED context sends DiPOLE triggers, energy and delay first. Look for
+KEPLER and VISAR shot images after camera matching, then VAREX panel images
+and, with calibration and usable panels, the cake, projection and lineout.
+DiPOLE power and scope profiles in this setup come from offline processing.
+Offline results can replace Metro values. Metro skips columns that already
+have results from another source.
 
 Keep the DAMNIT group instance and variable names in sync with the publishers
 in `dipole_views/damnit*.py`. For example, Metro writes the laser energy to

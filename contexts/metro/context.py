@@ -3,9 +3,10 @@
 Live operation follows the DAQ proposal and run. View info/VISAR for the
 shot summary, <camera>/shot for each matched frame and VAREX/shot/varex1
 and varex2 for dark-corrected images. DAMNIT/enabled defaults to false.
-When enabled, Metro publishes to the proposal's usr/Shared/amore database
-only while the DAQ reports ACQUIRING with valid proposal and run numbers.
-Check DAMNIT/status for the active run and submission results.
+When enabled, Metro uses the proposal and run recorded while the DAQ reports
+ACQUIRING. Queued writes and VAREX integrations can finish after the DAQ stops
+and still go to the original run in usr/Shared/amore. Check DAMNIT/status
+for the run and column names in the latest submission.
 
 VAREX/downsample sets the pixel stride for both shot and preshot panel
 displays. The default is 4 along each axis. Set it to 1 for full resolution

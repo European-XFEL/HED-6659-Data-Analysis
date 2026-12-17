@@ -520,7 +520,7 @@ class VISARShotViews(ViewGroup):
         self.last_train_id = tid
         run_id = None if run_id is None else int(run_id)
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
-        acquisition = daq_snapshot[0] if daq_snapshot else None
+        acquisition = daq_snapshot.acquisition if daq_snapshot else None
         new_acquisition = acquisition is not None and tid == acquisition[2]
         if new_acquisition:
             self.early_frames = None
