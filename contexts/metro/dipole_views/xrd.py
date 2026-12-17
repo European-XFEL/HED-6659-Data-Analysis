@@ -15,8 +15,10 @@ from metropc.context import View, ViewGroup
 
 from .daq import ACQUISITION, PROPOSAL_NUMBER, RUN_NUMBER
 from .devices import VAREX_SOURCES
+from .transfers import TRANSFER_TIMEOUT
 from .visar import (
     DIPOLE_TRIGGER,
+    EARLY_STREAK,
     FEL_TRAINS,
     FEL_TRIGGER,
     SHUTTER,
@@ -201,6 +203,7 @@ class VAREX(ViewGroup):
         self.proposal = proposal
         self.last_replay_sequence = None
         self.preshot_status = "No preshot observed"
+        self.shot_status = "No shot observed"
         self.calibration_file = calibration_file
         self.worker = None
         self.pending = deque()
@@ -239,6 +242,8 @@ class VAREX(ViewGroup):
         proposal_number: PROPOSAL_NUMBER = None,
         run_number: RUN_NUMBER = None,
         daq: ACQUISITION = None,
+        early: EARLY_STREAK = None,
+        timeout: TRANSFER_TIMEOUT = None,
         dipole_start: DIPOLE_TRIGGER = None,
         fel_start: MASTER_PPU = None,
         ppu_start: FEL_TRIGGER = None,
@@ -265,6 +270,13 @@ class VAREX(ViewGroup):
                 ):
                     self.stream.reset()
                     self.preshot_status = "No preshot observed"
+                    self.shot_status = "No shot observed"
+        if (timeout or {}).get("Metro/transferTimeout") == "pool":
+            return None
+        if early and fel_start != tid and ppu_start != tid:
+            # Do not advance past T or use its following frame as a prior dark.
+            self.shot_status = f"Waiting for shot {dipole_start} (received {tid} first)"
+            return None
         run = self.replay_run if self.replay_run is not None else run_number
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
         acquisition = daq_snapshot[0] if daq_snapshot else None
@@ -294,10 +306,24 @@ class VAREX(ViewGroup):
             shutter_open=_varex_shutter_open(shutter, shutter_bits),
             sample="-" if sample is None else _text(sample),
         )
-        if exposure is not None and exposure.kind == "preshot":
+        if exposure is not None and exposure.kind == "shot":
+            self.shot_status = (
+                f"Run {run} captured shot {tid} · {_panel_status(exposure)}"
+            )
+        elif exposure is not None and exposure.kind == "preshot":
             source = "PPU fallback" if use_ppu else "master timer"
             self.preshot_status = f"Run {run} captured preshot {tid} ({source})"
         elif exposure is None and (previous is None or previous < tid):
+            if dipole_start == tid:
+                self.shot_status = f"Skipped shot {tid} (no run number)"
+            elif (
+                previous is not None
+                and dipole_start is not None
+                and previous < dipole_start < tid
+            ):
+                self.shot_status = (
+                    f"Missed shot {dipole_start} (train gap {previous} to {tid})"
+                )
             expected = ppu_start if ppu_candidate else fel_start
             if expected == tid and dipole_start != tid:
                 reason = "no run number" if not run else "DAQ not acquiring"
@@ -327,7 +353,8 @@ class VAREX(ViewGroup):
             future = self.worker.submit(self.stream.analyze, exposure)
             self.pending.append((exposure.run_number, exposure.train_id, future))
 
-        if self.pending and self.pending[0][2].done():
+        # A late reducer still receives the exposure but Metro discards its output.
+        if not timeout and self.pending and self.pending[0][2].done():
             run, tid, future = self.pending.popleft()
             try:
                 return future.result()
@@ -351,7 +378,7 @@ class VAREX(ViewGroup):
         return (
             f"Run {run} · train {tid} · DiPOLE {dipole}<br>"
             f"Master PPU {master} · PPU {ppu} · train count {count}<br>"
-            f"{self.preshot_status}"
+            f"{self.preshot_status}<br>{self.shot_status}"
         )
 
     @View.Scalar_Reduce(name="VAREX/darkStatus", skip_empty=False)

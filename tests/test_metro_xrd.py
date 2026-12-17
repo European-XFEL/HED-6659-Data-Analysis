@@ -605,3 +605,195 @@ def test_live_integration_leaves_other_trains_free_and_preserves_runs(
     [(proposal, run, result)] = submitted
     assert (proposal, run, result.proposal, result.train_id) == (9877, 9, 9877, 56)
     np.testing.assert_allclose(result.panels["VAREX2"].image, -59)
+
+
+@pytest.mark.parametrize("arm2_offset", [0, 1])
+def test_live_patient_camera_train_can_overtake_dipole_trigger(stages, arm2_offset):
+    from metropc.buffer import EventBuffer
+
+    # Runs 49 and 53 had HAM at T. In 50 and 51 all streaks were at T+1.
+    trigger = 2827414860
+    views = [f"view#{name}/shot" for name in CAMERAS]
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=(
+            *views,
+            "view#VISAR/triggerTrainId",
+            PREFIX + "shot/varex1",
+            PREFIX + "shot/varex2",
+            PREFIX + "triggerStatus",
+        ),
+    )
+    inputs = {}
+    for camera in CAMERAS:
+        source, key = VISAR_DEVICES[camera]["detector"]
+        live = source.replace(":daqOutput", ":output")
+        inputs[f"karabo#{live}[{key}]"] = arm2_offset if camera == "VISAR_2w" else 1
+    panels = {PANEL.format(i) + f"@HED_DAQ_DATA/VAREX/{i}:output" for i in (1, 2)}
+    buffer = EventBuffer.by_strategy("patient", panels | inputs.keys(), 20)
+    pixels = np.full((8, 8), 10, dtype=np.uint16)
+    dispatched = []
+    shots = []
+    images = []
+    # PATIENT expires events in first-arrival order. Model the HAM frame
+    # arriving two train periods before the DAQ panels for the same tag.
+    for offset in range(-25, 35):
+        now = trigger + offset
+        for name in panels:
+            buffer.add_input(now - 2, name, pixels + (40 if offset == 2 else 0), now)
+        for name, tag_offset in inputs.items():
+            lag = 0 if "HAM_STREAK" in name else 2
+            if offset == tag_offset + lag:
+                buffer.add_input(trigger + tag_offset, name, pixels, now)
+        for tag, data in buffer.ready_events(now):
+            seq = len(dispatched)
+            dispatched.append(tag)
+            controls = event(tag, live=True, run=50)
+            controls[f"karabo#{DIPOLE_TRIGGER}"] = trigger
+            controls[f"karabo#{DIPOLE_ENERGY}"] = 33.25 if tag == trigger else 0
+            controls[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
+            controls[f"karabo#{PROPOSAL_NUMBER}"] = 9316
+            controls[f"karabo#{SHUTTER}"] = trigger <= tag < trigger + 5
+            out = send(seq % 2, tag, seq, {**controls, **data})
+            if "view#VISAR/triggerTrainId" in out:
+                shots.append(out)
+            if PREFIX + "shot/varex1" in out:
+                images.append(out)
+    assert (dispatched.index(trigger + 1) < dispatched.index(trigger)) == bool(
+        arm2_offset
+    )
+    assert (len(shots), len(images)) == (1, 1)
+    assert shots[0]["view#VISAR/triggerTrainId"] == trigger
+    for name in views:
+        attrs = shots[0][name].attrs
+        assert attrs["trigger_train_id"] == trigger
+        assert attrs["recorded_train_id"] == trigger + (
+            arm2_offset if "VISAR_2w" in name else 1
+        )
+        assert attrs["dipole_energy_j"] == 33.25
+    for number in (1, 2):
+        image = images[0][PREFIX + f"shot/varex{number}"]
+        assert image.attrs["train_id"] == trigger
+        assert image.attrs["run_number"] == 50
+        np.testing.assert_array_equal(image, 40)
+
+
+def test_live_results_survive_dropped_publication_trains(stages, monkeypatch):
+    from dipole_analysis.xrd.stream import XRDStream
+
+    started, release = Event(), Event()
+    analyze = XRDStream.analyze
+
+    def wait_for_drop(self, capture):
+        started.set()
+        assert release.wait(5)
+        return analyze(self, capture)
+
+    monkeypatch.setattr(XRDStream, "analyze", wait_for_drop)
+    check_arrival = ReduceContext.is_event_in_time
+
+    def delay_reduce(self, data, late_key, early_key):
+        if data.get("internal#train_id") == 105 and early_key == "pool_departure":
+            data["internal#pool_departure"] -= 10
+        return check_arrival(self, data, late_key, early_key)
+
+    monkeypatch.setattr(ReduceContext, "is_event_in_time", delay_reduce)
+    visar, xrd = "view#VISAR/triggerTrainId", PREFIX + "shot/trainId"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=(visar, xrd),
+    )
+
+    def train(tid, state="done"):
+        data = event(tid, live=True, shot=tid == 100)
+        data[f"karabo#{DAQ_STATE}"] = "ACQUIRING"
+        data[f"karabo#{PROPOSAL_NUMBER}"] = 9316
+        if state == "dropped_overdue_pool":
+            data["internal#frontend_queued"] = 0.0
+        return send(tid % 2, tid, -1, data, expected_state=state)
+
+    try:
+        assert train(100) == {}
+        assert started.wait(5)
+    finally:
+        release.set()
+    assert train(104, "dropped_overdue_pool") == {}
+    assert train(105, "dropped_overdue_reduce") == {}
+    assert train(106) == {visar: 100, xrd: 100}
+    assert train(107) == {}
+
+
+@pytest.mark.parametrize("limit", [1.0, 2.0])
+def test_live_transfer_limit_and_drop_counters(stages, monkeypatch, limit):
+    from metropc.stage import PoolContext
+
+    for stage, train, key in (
+        (PoolContext, 102, "frontend_queued"),
+        (ReduceContext, 103, "pool_departure"),
+    ):
+        check = stage.is_event_in_time
+
+        def delayed(self, data, late, early, *, train=train, key=key, check=check):
+            if data["internal#train_id"] == train and early == key:
+                data[f"internal#{early}"] = data[f"internal#{late}"] - 1.0138
+            return check(self, data, late, early)
+
+        monkeypatch.setattr(stage, "is_event_in_time", delayed)
+
+    status = "view#Metro/transferStatus"
+    params = {"visar_calibration_file": "", "varex_calibration_file": ""}
+    if limit == 1:
+        params["transfer_timeout_s"] = limit
+    send = stages(HED_CONTEXT.read_text(), parameters=params, subscriptions=(status,))
+    for seq in range(5):
+        tid = 100 + seq
+        state = "done"
+        if limit == 1 and tid in (102, 103):
+            state = "dropped_overdue_pool" if tid == 102 else "dropped_overdue_reduce"
+        out = send(seq % 2, tid, seq, event(tid, live=True), expected_state=state)
+    n = int(limit == 1)
+    assert f"Pool timeouts {n} · Reduce timeouts {n}" in out[status]
+    assert f"Limit {limit:g} s" in out[status]
+    if n:
+        assert "Last timeout at reduce on train 103" in out[status]
+
+
+def test_early_camera_frames_require_their_own_trigger_and_run(stages):
+    shot = "view#VISAR_2w/shot"
+    summary = "view#VISAR/shotSummary"
+    status = PREFIX + "triggerStatus"
+    source, key = VISAR_DEVICES["VISAR_2w"]["detector"]
+    path = f"karabo#{source.replace(':daqOutput', ':output')}[{key}]"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=(shot, summary, status),
+    )
+
+    def train(tid, trigger, run, frame=False):
+        data = event(tid, live=True, run=run)
+        data[f"karabo#{DIPOLE_TRIGGER}"] = trigger
+        if frame:
+            data[path] = np.ones((8, 8), dtype=np.uint16)
+        return send(tid % 2, tid, -1, data)
+
+    train(99, 100, 50)
+    assert "Waiting for shot 100" in train(101, 100, 50, frame=True)[status]
+    missed = train(107, 100, 50)
+    assert "Missed shot 100" in missed[status]
+    assert shot not in missed and summary not in missed
+
+    train(201, 200, 50, frame=True)
+    train(200, 200, 51)
+    changed = train(207, 200, 51)
+    assert "VISAR_2w missing" in changed[summary]
+    assert shot not in changed
+
+    train(301, 300, 51, frame=True)
+    train(300, 300, 51, frame=True)
+    train(301, 300, 51, frame=True)
+    ambiguous = train(307, 300, 51)
+    assert "VISAR_2w ambiguous" in ambiguous[summary]
+    assert shot not in ambiguous

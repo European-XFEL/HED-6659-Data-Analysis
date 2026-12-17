@@ -15,7 +15,8 @@ from weakref import finalize
 from metropc.context import View, ViewGroup
 
 from .daq import DAQ_STATE, PROPOSAL_NUMBER, RUN_NUMBER, recording_run
-from .visar import DIPOLE_DELAY, DIPOLE_ENERGY, DIPOLE_TRIGGER
+from .transfers import TRANSFER_TIMEOUT
+from .visar import DIPOLE_DELAY, DIPOLE_ENERGY, DIPOLE_TRIGGER, EARLY_STREAK
 
 _PROVENANCE = "Metro"
 log = logging.getLogger(__name__)
@@ -173,13 +174,21 @@ class DamnitPublisher(ViewGroup):
         state: DAQ_STATE = None,
         proposal: PROPOSAL_NUMBER = None,
         run: RUN_NUMBER = None,
+        early: EARLY_STREAK = None,
+        timeout: TRANSFER_TIMEOUT = None,
     ):
+        # A stripped event is not a DAQ stop.
+        if (timeout or {}).get("Metro/transferTimeout") == "pool":
+            return None
         # A late result from a pool worker must not restore old DAQ state.
         if self.last_train is not None and tid <= self.last_train:
             return None
-        self.last_train = tid
         identity = recording_run(state, proposal, run)
         previous = self.acquisition[:2] if self.acquisition is not None else None
+        # Leave T eligible for publication if its camera train arrived first.
+        if early and identity == previous:
+            return None
+        self.last_train = tid
         if identity != previous:
             self._cancel_submissions()
             # Discard pending cells and accumulated shots even if the same run resumes.

@@ -15,8 +15,10 @@ from metropc.context import View, ViewGroup
 from .daq import ACQUISITION, RUN_NUMBER
 from .devices import VISAR_DEVICES
 from .shot_summary import render_shot, render_varex
+from .transfers import TRANSFER_TIMEOUT
 
 DIPOLE_TRIGGER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"
+EARLY_STREAK = "view#[by-name]VISAR/earlyStreak*"
 FEL_TRIGGER = "HED_XTD6_PPU/MDL/PPU_TRIGGER.trainTrigger.sequenceStart"
 FEL_TRAINS = "HED_XTD6_PPU/MDL/PPU_TRIGGER.trainTrigger.numberOfTrains"
 DIPOLE_ENERGY = "APP_DIPOLE/MDL/DIPOLE_DIAGNOSTIC.energy2W"
@@ -387,6 +389,8 @@ class VISARShotViews(ViewGroup):
         self.run_id = None
         self.last_train_id = None
         self.last_sequence_id = None
+        self.early_frames = None
+        self.pending_shots = ()
         self.stream = None
         self.profile_streams = {}
         self.run_windows = None
@@ -449,6 +453,24 @@ class VISARShotViews(ViewGroup):
                 candidates = reference[1].candidates(image.values, time)
         return FrameEvidence(candidates_ns=candidates, payload=(image, time, space))
 
+    @View.Compute_Reduce(name="VISAR/earlyStreak", hidden=True)
+    def early_streak(
+        self,
+        tid: "internal#train_id",
+        dipole: DIPOLE_TRIGGER,
+        frames: "view#[by-name]*/frame",
+    ):
+        # PATIENT releases trains in first-input order. A streak camera can
+        # introduce T+1 before either VAREX panel has introduced T.
+        if (
+            not self.replay
+            and frames
+            and dipole > 0
+            and tid == int(dipole) + 1
+            and (self.last_train_id is None or self.last_train_id < dipole)
+        ):
+            return True
+
     @View.Compute_Reduce(name="VISAR/association", hidden=True, skip_empty=False)
     def associate(
         self,
@@ -458,6 +480,8 @@ class VISARShotViews(ViewGroup):
         waveforms: "view#[by-name]DiPOLE/*/waveform" = None,
         run_id: RUN_NUMBER = None,
         daq: ACQUISITION = None,
+        early: "VISAR/earlyStreak" = None,
+        timeout: TRANSFER_TIMEOUT = None,
         dipole: DIPOLE_TRIGGER = None,
         fel: FEL_TRIGGER = None,
         fel_trains: FEL_TRAINS = None,
@@ -487,6 +511,9 @@ class VISARShotViews(ViewGroup):
             if not self.replay:
                 return None
             run_id = self.run_id
+        if early:
+            self.early_frames = (run_id, tid, frames, waveforms)
+            return None
         rewind = self.last_train_id is not None and tid < self.last_train_id
         if tid == self.last_train_id or (rewind and not self.replay):
             return None
@@ -495,8 +522,11 @@ class VISARShotViews(ViewGroup):
         daq_snapshot = (daq or {}).get("DAQ/acquisition")
         acquisition = daq_snapshot[0] if daq_snapshot else None
         new_acquisition = acquisition is not None and tid == acquisition[2]
+        if new_acquisition:
+            self.early_frames = None
         if self.stream is None or run_id != self.run_id or rewind or new_acquisition:
             self.run_id = run_id
+            self.pending_shots = ()
             self.references.clear()
             self.summary = None
             self.varex_summary.clear()
@@ -580,12 +610,55 @@ class VISARShotViews(ViewGroup):
                     **timing, shutter_open=shutter_open, exposed=exposed
                 ),
             )
+        shots, profile_shots = self._advance(
+            tid, observations, waveforms, trigger_id, trigger_timing
+        )
+        if self.early_frames is not None:
+            early_run, early_tid, early_frames, early_waveforms = self.early_frames
+            if run_id != early_run or tid >= early_tid - 1:
+                self.early_frames = None
+            if run_id == early_run and trigger_id == early_tid - 1:
+                # The trigger may follow several other trains in the same
+                # PATIENT batch. Only release the frames on their own trigger.
+                self.last_train_id = early_tid
+                observations = {
+                    name.split("/", 1)[0]: FrameEvidence(
+                        payload=frame.assign_attrs(
+                            **timing, exposed=True, shutter_open=shutter_open
+                        )
+                    )
+                    for name, frame in early_frames.items()
+                    if name.split("/", 1)[0] in self.cameras
+                }
+                more_shots, more_profiles = self._advance(
+                    early_tid, observations, early_waveforms
+                )
+                shots += more_shots
+                profile_shots.update(more_profiles)
+
+        # Metro runs reduce on late events, then suppresses the entire output.
+        # Keep finalized shots until an event can carry them to subscribers.
+        shots = self.pending_shots + shots
+        self.pending_shots = shots if timeout else ()
+        if timeout:
+            return None
+        if shots or profile_shots or self.new_references or self.shutter_frames:
+            return {
+                "shots": shots,
+                "profile_shots": profile_shots,
+                "references": self.new_references,
+                "shutter_frames": self.shutter_frames,
+            }
+
+    def _advance(self, tid, frames, waveforms, trigger_id=None, trigger_timing=None):
+        from dipole_analysis.visar.metro_stream import FrameEvidence
+
         shots = self.stream.advance(
             tid,
             trigger_id=trigger_id,
-            frames=observations,
+            frames=frames,
             trigger_payload=trigger_timing,
-            run_id=run_id,
+            run_id=self.run_id,
         )
         profile_shots = {}
         for scope, stream in self.profile_streams.items():
@@ -594,17 +667,11 @@ class VISARShotViews(ViewGroup):
                 {} if waveform is None else {scope: FrameEvidence(payload=waveform)}
             )
             matches = stream.advance(
-                tid, trigger_id=trigger_id, frames=captures, run_id=run_id
+                tid, trigger_id=trigger_id, frames=captures, run_id=self.run_id
             )
             if matches:
                 profile_shots[scope] = matches[-1]
-        if shots or profile_shots or self.new_references or self.shutter_frames:
-            return {
-                "shots": shots,
-                "profile_shots": profile_shots,
-                "references": self.new_references,
-                "shutter_frames": self.shutter_frames,
-            }
+        return shots, profile_shots
 
     @View.Vector_Reduce(name="VISAR/shockTimes")
     def shocks(result: "VISAR/association"):

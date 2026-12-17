@@ -21,10 +21,20 @@ frame on this train and the last train that updated its dark. VAREX uses
 isOpened first and falls back to the switch if that readback is unavailable.
 
 VAREX/triggerStatus shows both PPU timers, the DiPOLE timer and the last
-preshot decision. During acquisition, if the master PPU timer is missing or
+shot and preshot decisions. During acquisition, if the master PPU timer is missing or
 stale, VAREX accepts a single-train PPU start on the exact train when the
 DiPOLE timer is present and points elsewhere. DiPOLE shots take priority.
 The fallback cannot recover a train missing from the live stream.
+
+Metro can deliver the streak frames at trigger +1 before the trigger itself,
+even with PATIENT matching. The live context keeps these frames for the
+matching shot and selects the VAREX panels on the trigger train.
+
+Metro/transferStatus counts internal timeouts going into the pool and
+the reducer since context load. transfer_timeout_s defaults to 2 seconds.
+Each worker applies the limit after its first view execution. A pool timeout
+removes the train inputs. On a reducer timeout Metro suppresses output, so
+completed VISAR shots and VAREX results wait for a later event.
 
 Set the following Metro parameters at startup and reload after changes.
 Relative TOML paths start in this context's directory.
@@ -55,6 +65,7 @@ publishes to DAMNIT.
 from pathlib import Path
 
 from dipole_views.damnit import DamnitPublisher
+from dipole_views.transfers import LiveTransfers
 from dipole_views.visar import offset_window, streak_views, trigger_views
 from dipole_views.xrd import PANEL1_DA, PANEL2_DA, VAREX
 
@@ -102,4 +113,6 @@ VAREX(
 )
 trigger_views()
 if not replay:
+    parameters(transfer_timeout_s=2.0)
+    LiveTransfers(transfer_timeout_s)
     DamnitPublisher(visar.cameras)

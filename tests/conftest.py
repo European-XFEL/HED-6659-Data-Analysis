@@ -58,7 +58,7 @@ def stages(monkeypatch):
                 assert reduce.sr.sockets.poll(2000)
                 reduce.serve_output()
 
-            def send(worker, tid, sequence, paths=None):
+            def send(worker, tid, sequence, paths=None, *, expected_state="done"):
                 event = {
                     "internal#train_id": tid,
                     "internal#ctx_version": 0,
@@ -73,7 +73,7 @@ def stages(monkeypatch):
                 while receiver.poll(2000):
                     opcode, data = receiver.recv_protocol()
                     if opcode == b"event":
-                        assert data["state"] == "done"
+                        assert data["state"] == expected_state
                         assert data["train_id"] == tid
                         return messages
                     messages[opcode.decode()] = data["data"]
