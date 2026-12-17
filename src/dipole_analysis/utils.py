@@ -33,7 +33,7 @@ def dipole_trigger(run: DataCollection) -> np.ndarray:
 
 
 @cache
-def fel_trigger(run: DataCollection, offset: int=0) -> DataCollection:
+def fel_trigger(run: DataCollection, offset: int = 0) -> np.ndarray:
     """Select train IDs based on Dipole trigger information from a DataCollection."""
     seq_start = run["HED_PLAYGROUND/MDL/MASTER_TIMER_PPU", "sequenceStart"].ndarray()
     start_train_ids = np.unique(seq_start) + offset
@@ -70,11 +70,14 @@ def dipole_ppu_open(run: DataCollection):
 def sample_name(run, train_id=None):
     """Return the recorded name for a train, or sorted unique names for a run.
 
-    Proposal 6659 uses the sample mover. Other proposals use the position list.
+    The sample mover records the actual name on 9316 and sampleName on 6659.
+    Other proposals use the position list.
     Pass the physical trigger train ID when labelling a laser shot.
     """
-    if run.is_single_run and run.run_metadata().get("proposalNumber") == 6659:
-        source, key = "COMP_HED_IA2_DLC/MDL/DlcSampleMover", "sampleName"
+    proposal = run.run_metadata().get("proposalNumber") if run.is_single_run else None
+    if proposal in (6659, 9316):
+        source = "COMP_HED_IA2_DLC/MDL/DlcSampleMover"
+        key = "actualSampleName" if proposal == 9316 else "sampleName"
     else:
         source, key = "HED_PLAYGROUND/MDL/SamplePositionList_2", "actualSampleName"
 
@@ -90,6 +93,23 @@ def sample_name(run, train_id=None):
 
     recorded = samples[by_id[[train_id]]].ndarray()
     return recorded[0] if recorded.size else "-"
+
+
+def run_sample_name(run: DataCollection) -> str:
+    """Summarize shot samples, then FEL-only samples, then run-wide names."""
+    trains = dipole_trigger(run)
+    if (
+        trains.size == 0
+        and "HED_PLAYGROUND/MDL/MASTER_TIMER_PPU" in run.control_sources
+    ):
+        trains = fel_trigger(run)
+    if trains.size:
+        names = [sample_name(run, tid) for tid in trains]
+    else:
+        names = sample_name(run)
+        if isinstance(names, str):
+            return names
+    return ", ".join(dict.fromkeys(names)) or "-"
 
 
 def save_tiff(array, output):
