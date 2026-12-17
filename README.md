@@ -126,8 +126,18 @@ Offline results can replace Metro values. Metro skips columns that already
 have results from another source.
 
 Keep the DAMNIT group instance and variable names in sync with the publishers
-in `dipole_views/damnit*.py`. For example, Metro writes the laser energy to
-`dipole_analysis.energy`.
+in `dipole_views/damnit*.py` and `dipole_analysis.damnit.online`. For example,
+Metro writes the laser energy to `dipole_analysis.energy`.
+
+### Publish from HedRunAnalysis at run close
+
+Install this checkout with the `damnit` extra in the Karabo device's
+analysis Python. Disable Metro's `DAMNIT/enabled` and enable
+`submitToDamnit` on the HedRunAnalysis overview. This switch applies to
+new DAQ requests only. The workers use the recorded run, including its
+own VAREX darks, to populate the HED online columns. They mark results
+as `HedRunAnalysis` and skip existing offline results. Check the analysis
+log for individual submissions. Manual reprocessing only exports files.
 
 ## Reprocess standalone VISAR and VAREX files
 

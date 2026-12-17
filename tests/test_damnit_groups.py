@@ -649,3 +649,75 @@ from dipole_groups import DiPOLE
 
 laser = DiPOLE(crop_profiles=False, profile_515_window_ns=(0, 20))
 """)
+
+
+def test_online_camera_cells_use_recorded_ids_and_trigger_offsets():
+    from dipole_analysis.damnit.online import camera_cells
+
+    camera = _Camera(_CameraRun(1), "VISAR_1w", 1, single=True)
+    cells = camera_cells(camera)
+    assert set(cells) == {
+        "visar_1w.shot",
+        "visar_1w.reference",
+        "visar_1w.sweep_time",
+        "visar_1w.sweep_delay",
+        "visar_1w.sensitivity",
+        "visar_1w.shocks",
+    }
+    shot = cells["visar_1w.shot"].data
+    assert shot.trainId.item() == 101
+    assert shot.trigger_train_id.item() == 100
+    assert shot.train_id_offset.item() == 1
+    assert {"fel", "breakout"} <= _marks(shot).keys()
+    assert cells["visar_1w.reference"].data.trainId.item() == 90
+    assert cells["visar_1w.shocks"].get_summary() == 3.5
+
+
+def test_online_dipole_cells_do_not_require_camera_or_scope_data(monkeypatch):
+    from dipole_analysis import visar
+    from dipole_analysis.damnit.online import dipole_cells
+
+    def laser(camera, run):
+        assert camera is None
+        return _Laser(run.triggers, [])
+
+    monkeypatch.setattr(visar, "DIPOLE", laser)
+    assert dipole_cells(_LaserRun()) == {}
+    cells = dipole_cells(_LaserRun(100, 120, 140, 160))
+    assert set(cells) == {
+        "dipole_analysis.triggers",
+        "dipole_analysis.energy",
+        "dipole_analysis.delay",
+    }
+    assert cells["dipole_analysis.triggers"].get_summary() == 4
+    assert cells["dipole_analysis.energy"].get_summary() == 10.0
+    assert cells["dipole_analysis.delay"].get_summary() == pytest.approx(8 / 3)
+
+
+def test_online_submission_protects_merged_results(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from dipole_analysis.damnit.online import eligible_cells
+
+    with closing(sqlite3.connect(tmp_path / "runs.sqlite")) as db:
+        db.executescript("""
+            CREATE TABLE metameta(key, value);
+            INSERT INTO metameta VALUES ('proposal', 9316);
+            CREATE TABLE run_variables(proposal, run, name, provenance);
+            INSERT INTO run_variables VALUES
+                (9316, 57, 'a', 'Metro'),
+                (9316, 57, 'b', 'HedRunAnalysis'),
+                (9316, 57, 'c', 'context.py'),
+                (9316, 57, 'd', NULL),
+                (9316, 58, 'e', 'context.py');
+        """)
+    cells = dict.fromkeys("abcde", 1)
+    replace = {"Metro", "HedRunAnalysis"}
+    assert eligible_cells(tmp_path, 9316, 57, cells, replace=replace) == {
+        "a": 1,
+        "b": 1,
+        "e": 1,
+    }
+    with pytest.raises(ValueError, match="p009317"):
+        eligible_cells(tmp_path, 9317, 57, cells, replace=replace)

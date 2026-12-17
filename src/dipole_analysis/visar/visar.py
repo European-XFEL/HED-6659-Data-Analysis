@@ -1181,13 +1181,15 @@ class _VISARRun:
 
 def save_visar_run(
     proposal, run_number, config_file, output, *, camera_windows=None,
-    dipole_windows=None, camera_names=None,
+    dipole_windows=None, camera_names=None, on_results=None,
 ):
     """Write products for recorded cameras using the same windows as VISAR().
 
     Set ``camera_names`` to select the cameras to export and pool for shock
     detection. Return the successfully exported cameras and the cameras that
-    failed as two tuples of camera names.
+    failed as two tuples of camera names. If supplied, call
+    ``on_results(run, cameras)`` with a mapping of successfully exported
+    cameras, even when empty, so run-level results remain available.
     """
     cameras = _VISARRun(
         open_run(proposal, run_number), config_file,
@@ -1206,6 +1208,8 @@ def save_visar_run(
             log.info("%s processed successfully", name)
             saved.append(name)
 
+    if on_results is not None:
+        on_results(cameras.run, {name: cameras.camera(name) for name in saved})
     return tuple(saved), tuple(failed)
 
 

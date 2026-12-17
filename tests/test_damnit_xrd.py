@@ -12,8 +12,8 @@ if not hasattr(damnit_context, "Group"):
     pytest.skip("DAMNIT with Group support is required", allow_module_level=True)
 
 from dipole_groups import xrd
-from dipole_views.damnit_xrd import VAREXCells
 
+from dipole_analysis.damnit.online import VAREXCells
 from dipole_analysis.xrd.result import PanelFrame, XRDResult
 
 

@@ -1,12 +1,36 @@
-"""Publish VAREX results to DAMNIT as Metro receives them."""
+"""DAMNIT publishing helpers shared by Metro and the HED run workers."""
+
+import sqlite3
+from contextlib import closing
 
 from damnit.context import Cell
 
-from dipole_analysis.damnit import xrd as xrd_cells
+from . import xrd as xrd_cells
+
+
+def eligible_cells(destination, proposal, run, cells, *, replace):
+    # Protect results DAMNIT has already merged. The submit API accepts
+    # new names, including results produced before a context is registered.
+    db_uri = (destination / "runs.sqlite").resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(db_uri, uri=True)) as db:
+        stored = db.execute(
+            "SELECT value FROM metameta WHERE key = 'proposal'"
+        ).fetchone()
+        if stored is None or int(stored[0]) != proposal:
+            raise ValueError(f"{destination} is not a p{proposal:06} database")
+        existing = {
+            name
+            for name, provenance in db.execute(
+                "SELECT name, provenance FROM run_variables WHERE proposal=? AND run=?",
+                (proposal, run),
+            )
+            if provenance not in replace
+        }
+    return {name: cell for name, cell in cells.items() if name not in existing}
 
 
 class VAREXCells:
-    """Build the example DAMNIT context's XRD cells from ordered Metro results.
+    """Build online XRD cells from ordered exposures.
 
     Publish the latest preshot as it arrives, then the shot and its reference.
     Keep the latest usable preshot projection and lineout until the shot;
@@ -76,3 +100,43 @@ class VAREXCells:
         if self._shot_seen:
             self._preshot = None
         return {f"varex.{name}": cell for name, cell in cells.items()}
+
+
+def dipole_cells(run):
+    """Use physical triggers independently of which camera frames were saved."""
+    from ..visar import DIPOLE
+    from .dipole import scalar_cell
+
+    laser = DIPOLE(None, run)
+    ids = laser.dataset.trainId
+    if not ids.size:
+        return {}
+    return {
+        "dipole_analysis.triggers": Cell(
+            ids.rename("trigger_train_id"), summary_value=ids.size
+        ),
+        "dipole_analysis.energy": scalar_cell(laser.energy()),
+        "dipole_analysis.delay": scalar_cell(laser.delay()),
+    }
+
+
+def camera_cells(camera):
+    """Format the saved camera with the same variables as the DAMNIT group."""
+    from . import visar
+
+    frames = visar.frames(camera)
+    if not frames.sizes["trainId"]:
+        return {}
+    cells = {
+        "shot": visar.shot(frames, camera),
+        "reference": visar.reference(frames),
+        "sweep_time": visar.sweep_time(camera),
+        "sweep_delay": visar.sweep_delay(camera),
+        "sensitivity": visar.sensitivity(camera),
+        "shocks": visar.shocks(camera),
+    }
+    return {
+        f"{camera.name.lower()}.{name}": cell
+        for name, cell in cells.items()
+        if cell is not None
+    }

@@ -153,7 +153,7 @@ def write_xrd_result(result: XRDResult, output):
         _publish(staged, output, absent)
 
 
-def _write_run(processor, directory):
+def _write_run(processor, directory, on_result=None):
     absent = set()
     pairing = PreshotFit()
     with (directory / "shock_fraction.csv").open("w", newline="") as stream:
@@ -178,16 +178,19 @@ def _write_run(processor, directory):
                 )
             elif result.kind == "shot":
                 absent.add(f"shock_fraction_tid_{train_id}.png")
+            if on_result is not None:
+                on_result(result, fit)
             del result  # Retain only the preceding lineout when reading the next train.
     return absent
 
 
-def save_xrd_run(proposal, run, *, output, poni, source, target):
+def save_xrd_run(proposal, run, *, output, poni, source, target, on_result=None):
     """Analyze the two-panel geometry and publish products in a run-specific directory.
 
     Use the source and target HEXRD calibrations to project onto the detector
     described by the PONI file. A missing panel produces a partial train result.
-    Calibration, analysis and export errors propagate to the caller.
+    Optional ``on_result(result, fit)`` receives each exposure in train order
+    with its fit or None. Calibration, analysis and export errors propagate.
     """
     from .projection import Projection
 
@@ -202,5 +205,5 @@ def save_xrd_run(proposal, run, *, output, poni, source, target):
             processor = XRDProcessor(
                 data, poni=poni, projection=Projection(source, target)
             )
-            absent = _write_run(processor, staged)
+            absent = _write_run(processor, staged, on_result)
         _publish(staged, output, absent)

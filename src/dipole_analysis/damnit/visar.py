@@ -5,7 +5,9 @@ import json
 import numpy as np
 import xarray as xr
 from damnit_ctx import Cell
+from extra_data.exceptions import PropertyNameError
 
+from ..visar.devices import KEPLER_CAMERAS
 from ..visar.image import _nonzero_slices
 
 _FEL_COLOR = "#E76AFF"
@@ -198,3 +200,107 @@ def quantity_cell(values):
     finite = data[np.isfinite(data)]
     if finite.size:
         return Cell(values, summary_value=finite[0])
+
+
+def frames(analysis):
+    frames = analysis.frame_data()
+    if analysis.name in KEPLER_CAMERAS and frames.sizes["trainId"]:
+        return crop_kepler_frames(frames)
+    return frames
+
+
+def shot(frames, analysis):
+    """Return annotated images with calibrated axes at native pixel spacing.
+
+    A single shot is a DataArray. For multiple shots, the Dataset holds one
+    annotated image per recorded ID so each keeps its own axes and marks.
+    """
+    shots = frames.isel(trainId=frames.type == "shot")
+    count = shots.sizes["trainId"]
+    if not count:
+        return None
+    shots = with_trigger_ids(shots)
+    measured = {
+        "fel": analysis.fel_delay(),
+        "dipole_energy": analysis.dipole.energy(),
+        "dipole_delay": analysis.dipole.delay(),
+        "sweep_delay": analysis.sweep_delay(),
+    }
+    breakout = _shot_shocks(analysis)
+    if breakout is not None:
+        measured["breakout"] = breakout.isel({"Shock time": 0}, drop=True)
+    shot_ids = shots.trainId.values
+    quantities = xr.Dataset(
+        {
+            name: values.reset_coords(drop=True).reindex(trainId=shot_ids)
+            for name, values in measured.items()
+        }
+    )
+    if breakout is None:
+        quantities["breakout"] = np.nan
+
+    if count == 1:
+        measured_shot = quantities.isel(trainId=0)
+        image = shot_image(shots.isel(trainId=0), measured_shot)
+        return shot_cell(image, measured_shot.fel.item())
+    images = {
+        f"shot_{train_id}": shot_image(
+            shots.sel(trainId=train_id),
+            quantities.sel(trainId=train_id),
+            separate_axes=True,
+        )
+        for train_id in shot_ids
+    }
+    return multishot_cell(images, quantities.fel[0].item(), attrs=shots.attrs)
+
+
+def reference(frames):
+    """Corrected reference with calibrated time and space axes."""
+    references = frames.isel(trainId=frames.type == "reference")
+    if references.sizes["trainId"]:
+        frame = references.isel(trainId=0)
+        steps = tuple((size + 511) // 512 for size in frame.image.shape)
+        return Cell(references, preview=frame_image(frame, steps=steps))
+
+
+def sweep_time(analysis):
+    if analysis.dataset.sizes["trainId"]:
+        analysis.sweep_time()
+        return analysis.dataset["Sweep time"]
+
+
+def sweep_delay(analysis):
+    """Calibrated delays with the first finite shot as the table value."""
+    if analysis.dataset.sizes["trainId"]:
+        values = analysis.sweep_delay()
+        return quantity_cell(
+            values.assign_attrs(units=values.attrs.get("units") or "ns")
+        )
+
+
+def sensitivity(analysis):
+    """Sensitivity with the first finite shot as the table value."""
+    if analysis.name != "SOP" and analysis.dataset.sizes["trainId"]:
+        try:
+            values = analysis.sensitivity()
+        except PropertyNameError:
+            return None
+        return quantity_cell(values)
+
+
+def _shot_shocks(analysis):
+    if analysis.name == "SOP" or not analysis.dataset.sizes["trainId"]:
+        return None
+    values = analysis.shocks()
+    if values.sizes["Shock time"]:
+        return values.isel(trainId=values.type == "shot")
+
+
+def shocks(analysis):
+    """Store all shot shocks and summarize the first available breakout."""
+    values = _shot_shocks(analysis)
+    if values is not None:
+        first_shocks = values.isel({"Shock time": 0}).values
+        finite = first_shocks[np.isfinite(first_shocks)]
+        if finite.size:
+            return Cell(values, summary_value=finite[0])

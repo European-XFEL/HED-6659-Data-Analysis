@@ -4,10 +4,8 @@
 # ruff: noqa: F821
 
 import logging
-import sqlite3
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from functools import cached_property
 from threading import Event
 from typing import NamedTuple
@@ -48,7 +46,7 @@ class _Writer:
         import damnit.context  # noqa: F401
 
         if kind == "xrd":
-            from .damnit_xrd import VAREXCells
+            from dipole_analysis.damnit.online import VAREXCells
 
             return self._adapter(VAREXCells).update(*value)
         if kind == "dipole":
@@ -64,26 +62,11 @@ class _Writer:
         return visar.update_shot(value)
 
     def _eligible(self, cells):
-        # Protect results DAMNIT has already merged. The submit API accepts
-        # new names, including results produced before a context is registered.
-        db_uri = (self.destination / "runs.sqlite").resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(db_uri, uri=True)) as db:
-            proposal = db.execute(
-                "SELECT value FROM metameta WHERE key = 'proposal'"
-            ).fetchone()
-            if proposal is None or int(proposal[0]) != self.proposal:
-                raise ValueError(
-                    f"{self.destination} is not a p{self.proposal:06} database"
-                )
-            existing = {
-                name
-                for name, provenance in db.execute(
-                    "SELECT name, provenance FROM run_variables WHERE proposal=? AND run=?",
-                    (self.proposal, self.run),
-                )
-                if provenance != _PROVENANCE
-            }
-        return {name: cell for name, cell in cells.items() if name not in existing}
+        from dipole_analysis.damnit.online import eligible_cells
+
+        return eligible_cells(
+            self.destination, self.proposal, self.run, cells, replace={_PROVENANCE}
+        )
 
     def publish(self, observations, cancelled, shutdown):
         if cancelled.is_set() or shutdown.is_set():

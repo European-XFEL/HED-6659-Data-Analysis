@@ -332,15 +332,20 @@ def test_batch_selects_cameras_and_reports_partial_exports(monkeypatch, tmp_path
             if name == "KEPLER1":
                 raise ValueError("invalid calibration")
 
-        return SimpleNamespace(save=save)
+        return SimpleNamespace(name=name, save=save)
 
     monkeypatch.setattr(visar, "open_run", lambda proposal, run_number: run)
     for name in recorded:
         monkeypatch.setitem(visar._CAMERA_CLASSES, name, camera)
 
+    results = Mock()
     assert visar.save_visar_run(
-        11658, 390, None, tmp_path, camera_names=selected
+        11658, 390, None, tmp_path, camera_names=selected, on_results=results
     ) == (("VISAR_2w",), ("KEPLER1",))
+    data, cameras = results.call_args.args
+    assert data is run
+    assert list(cameras) == ["VISAR_2w"]
+    assert cameras["VISAR_2w"].name == "VISAR_2w"
     assert saved == [(name, tmp_path) for name in selected]
 
     run.instrument_sources.remove(visar.VISAR_DEVICES["KEPLER1"]["detector"][0])
@@ -348,6 +353,13 @@ def test_batch_selects_cameras_and_reports_partial_exports(monkeypatch, tmp_path
     assert visar.save_visar_run(
         11658, 390, None, tmp_path, camera_names=selected
     ) == (selected, ())
+
+    run.instrument_sources.clear()
+    results.reset_mock()
+    assert visar.save_visar_run(
+        11658, 390, None, tmp_path, camera_names=selected, on_results=results
+    ) == ((), ())
+    results.assert_called_once_with(run, {})
 
 
 def test_shocks_skip_recorded_cameras_without_calibration(
