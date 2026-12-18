@@ -90,10 +90,22 @@ def render_shot(shot, *, font_size_pt):
 def render_varex(info, *, font_size_pt):
     size = max(1, int(font_size_pt))
     lines = ["<b>VAREX</b>", escape(info["status"])]
-    if info["multiplier"] is not None:
+    if info.get("kind") == "preshot":
+        lines[0] = "<b>VAREX preshot</b>"
+    elif info["multiplier"] is not None:
         lines.append(
             f"Preshot train {info['preshot_train_id']} · Scale ×{info['multiplier']:.4f}"
         )
     else:
         lines.append("No fitted preshot")
     return f'<div align="left" style="font-size: {size}pt">{"<br>".join(lines)}</div>'
+
+
+def render_preshot(timing, status, font_size_pt):
+    sample = timing["sample"]
+    return (
+        f'<div align="left" style="font-size: {max(1, font_size_pt)}pt">'
+        f"<b>Preshot · train {timing['trigger_train_id']} · run {timing['run_id']}</b><br>"
+        + (f"Sample {escape(sample)}<br>" if sample else "")
+        + f"{status}</div>"
+    )

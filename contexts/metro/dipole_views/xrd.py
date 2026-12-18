@@ -55,8 +55,10 @@ def _attrs(result):
 
 
 def _panel_status(result):
+    fallback = getattr(result, "fallback_panels", ())
     return ", ".join(
-        f"{name} {panel.status} ({len(panel.dark_train_ids)} darks)"
+        f"{name} {panel.status} ({len(panel.dark_train_ids)} "
+        f"{'fallback ' if name in fallback else ''}darks)"
         for name, panel in result.panels.items()
     )
 
@@ -110,6 +112,7 @@ class _ExposureViews(ViewGroup):
     def __init__(self, kind, varex):
         self.kind = kind
         self.varex = varex
+        self.last_preview = -1
         super().__init__(prefix=f"VAREX/{kind}/")
 
     @View.Compute_Reduce(name="{prefix}measurement", hidden=True)
@@ -118,24 +121,39 @@ class _ExposureViews(ViewGroup):
         if result.kind == self.kind:
             return result
 
+    @View.Compute_Reduce(name="{prefix}panelData", hidden=True, skip_empty=False)
+    def panel_data(
+        self, result: "{prefix}measurement" = None, timeout: TRANSFER_TIMEOUT = None
+    ):
+        if self.kind != "preshot" or self.varex.replay_run is not None:
+            return result
+        # A fallback preshot can be displayed before its integration finishes.
+        # Don't publish it twice or overwrite it with an older queued result.
+        if self.varex.previews and not timeout:
+            preview = self.varex.previews.popleft()
+            self.last_preview = preview.train_id
+            return preview
+        if result is not None and result.train_id > self.last_preview:
+            return result
+
     @View.Scalar_Reduce(name="{prefix}trainId")
-    def train_id(result: "{prefix}measurement"):
+    def train_id(result: "{prefix}panelData"):
         return result.train_id
 
     @View.Scalar_Reduce(name="{prefix}runNumber")
-    def run_number(result: "{prefix}measurement"):
+    def run_number(result: "{prefix}panelData"):
         return result.run_number
 
     @View.Scalar_Reduce(name="{prefix}status")
-    def status(result: "{prefix}measurement"):
+    def status(result: "{prefix}panelData"):
         return _panel_status(result)
 
     @View.Image_Reduce(name="{prefix}varex1")
-    def varex1(self, result: "{prefix}measurement"):
+    def varex1(self, result: "{prefix}panelData"):
         return _panel_image(result, "VAREX1", self.varex.downsample)
 
     @View.Image_Reduce(name="{prefix}varex2")
-    def varex2(self, result: "{prefix}measurement"):
+    def varex2(self, result: "{prefix}panelData"):
         return _panel_image(result, "VAREX2", self.varex.downsample)
 
     @View.Image_Reduce(name="{prefix}projection")
@@ -196,9 +214,11 @@ class VAREX(ViewGroup):
         proposal=0,
         sample_source=SAMPLE,
         direct=False,
+        show_preshots=False,
         panel1_da=PANEL1_DA,
         panel2_da=PANEL2_DA,
     ):
+        self.show_preshots = show_preshots
         self.replay_run = replay_run
         self.proposal = proposal
         self.last_replay_sequence = None
@@ -209,6 +229,7 @@ class VAREX(ViewGroup):
         self.calibration_file = calibration_file
         self.worker = None
         self.pending = deque()
+        self.previews = deque()
 
         def panel_path(name, da):
             source = VAREX_SOURCES[name]
@@ -352,6 +373,8 @@ class VAREX(ViewGroup):
             return None
 
         if exposure is not None:
+            if exposure.fallback_panels:
+                self.previews.append(exposure)
             if self.worker is None:
                 self.worker = ThreadPoolExecutor(
                     max_workers=1, thread_name_prefix="varex"
@@ -411,6 +434,9 @@ class VAREX(ViewGroup):
         for name, frame in (("VAREX1", panel1), ("VAREX2", panel2)):
             ids = self.stream.darks[name].ids
             last = f"last dark {ids[-1]}" if ids else "no dark"
+            fallback = self.stream.fallback_darks.get(name)
+            if fallback is not None and fallback.ids:
+                last = f"last fallback dark {fallback.ids[-1]}"
             if frame is None or not np.size(frame):
                 incoming = "missing frame"
             elif np.ndim(frame) != 2:
@@ -432,9 +458,9 @@ class VAREX(ViewGroup):
             return event
 
     @View.Compute_Reduce(name="VAREX/shotInfo", hidden=True)
-    def shot_info(analysis: "VAREX/analysis"):
+    def shot_info(self, analysis: "VAREX/analysis"):
         result, fit = analysis
-        if result.kind == "shot":
+        if result.kind == "shot" or self.show_preshots:
             return {
                 **_attrs(result),
                 "status": _panel_status(result),

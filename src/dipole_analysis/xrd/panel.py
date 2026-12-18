@@ -35,9 +35,15 @@ class VAREX:
         tids, counts = np.unique(self.data.train_id_coordinates(), return_counts=True)
         self._frames = set(map(int, tids[counts == 1]))
         self._ambiguous = set(map(int, tids[counts > 1]))
-        exposed = set(ppu_trigger(run)).union(dipole_ppu_open(run).values)
-        exposed.update(tid for tid, _ in shot_trains(run))
-        self.dark_train_ids = tuple(sorted(self._frames - exposed)[:n_dark_frames])
+        triggers = shot_trains(run)
+        unexposed = self._frames.difference(
+            ppu_trigger(run), (tid for tid, _ in triggers)
+        )
+        darks = unexposed.difference(dipole_ppu_open(run).values)
+        # A PPU-only acquisition can have the DiPOLE shutter open throughout.
+        if not darks and triggers and all(kind == "preshot" for _, kind in triggers):
+            darks = unexposed
+        self.dark_train_ids = tuple(sorted(darks)[:n_dark_frames])
 
     def status(self, train_id: int) -> str:
         """Report whether a unique frame and a measured dark are available."""

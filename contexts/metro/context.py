@@ -1,8 +1,18 @@
 """HED Metro context for KEPLER1, VISAR_1w, VISAR_2w and two VAREX panels.
 
-Live operation follows the DAQ proposal and run. View info/VISAR for the
-shot summary, <camera>/shot for each matched frame and VAREX/shot/varex1
-and varex2 for dark-corrected images. DAMNIT/enabled defaults to false.
+Live operation follows the DAQ proposal and run. View <camera>/shot and
+VAREX/shot for DiPOLE exposures. View <camera>/preshot and VAREX/preshot
+for PPU master preshots, including sequences without a DiPOLE shot.
+Check info/VISAR for the exposure type and train.
+
+The cameras trigger on the X-ray pulse but can record later train IDs.
+Each camera updates once per preshot from the next 20 trains. VISAR_2w can
+also tag the master train alone. The offsets in info/VISAR are differences
+between each recorded train ID and the master train ID.
+Unmatched cameras keep their previous images. Set show_preshots to false
+at startup to disable VISAR preshot views and preshot summaries.
+
+DAMNIT/enabled defaults to false.
 When enabled, Metro uses the proposal and run recorded while the DAQ reports
 ACQUIRING. Queued writes and VAREX integrations can finish after the DAQ stops
 and still go to the original run in usr/Shared/amore. Check DAMNIT/status
@@ -20,6 +30,13 @@ The dark count and dark_train_ids describe up to 30 recent updates.
 VAREX/darkStatus shows the shutter readbacks, whether each panel has a
 frame on this train and the last train that updated its dark. VAREX uses
 isOpened first and falls back to the switch if that readback is unavailable.
+
+For a preshot with no closed-shutter dark, each panel can use earlier
+open-shutter frames from this acquisition outside the X-ray sequence.
+VAREX/triggerStatus identifies fallback darks. The native preshot images
+appear immediately while integration runs. A DiPOLE start or announcement
+disables the fallback for this acquisition. DiPOLE correction and shock
+fraction fitting never use these darks.
 
 triggerFEL and triggerDipole show the sequenceStart train IDs from
 MASTER_TIMER_PPU and MASTER_TIMER_DIPOLE. VAREX uses the same timers for
@@ -73,6 +90,7 @@ publishes to DAMNIT.
 from pathlib import Path
 
 from dipole_views.damnit import DamnitPublisher
+from dipole_views.preshot import PreshotViews
 from dipole_views.transfers import LiveTransfers
 from dipole_views.visar import offset_window, streak_views, trigger_views
 from dipole_views.xrd import MASTER_PPU, PANEL1_DA, PANEL2_DA, VAREX
@@ -84,6 +102,7 @@ parameters(
     visar_1w_offsets=[0, 5],
     visar_2w_offsets=[0, 5],
     sample_source="HED_PLAYGROUND/MDL/SamplePositionList_2.actualSampleName",
+    show_preshots=True,
     varex_direct=False,
     varex1_da=PANEL1_DA,
     varex2_da=PANEL2_DA,
@@ -111,12 +130,15 @@ visar = streak_views(
     },
     sample_source=sample_source,
 )
+if show_preshots:
+    PreshotViews(visar, sample_source)
 VAREX(
     context_dir / varex_calibration_file if varex_calibration_file else None,
     replay_run=replay_run if replay else None,
     proposal=proposal if replay else 0,
     sample_source=sample_source,
     direct=varex_direct,
+    show_preshots=show_preshots,
     panel1_da=varex1_da,
     panel2_da=varex2_da,
 )
