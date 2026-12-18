@@ -14,7 +14,7 @@ from metropc.context import View, ViewGroup
 
 from .daq import ACQUISITION, RUN_NUMBER
 from .devices import VISAR_DEVICES
-from .shot_summary import render_shot, render_varex
+from .shot_summary import render_preshot, render_shot, render_varex
 from .transfers import TRANSFER_TIMEOUT
 
 DIPOLE_TRIGGER = "HED_PLAYGROUND/MDL/MASTER_TIMER_DIPOLE.sequenceStart"
@@ -810,6 +810,7 @@ class VISARShotViews(ViewGroup):
         self,
         result: "VISAR/association" = None,
         xrd: "view#[by-name]VAREX/shotInfo*" = None,
+        preshot: "view#[by-name]VISAR/preshotData*" = None,
     ):
         updated = bool(result and result["shots"])
         if updated:
@@ -818,6 +819,15 @@ class VISARShotViews(ViewGroup):
                 shot.trigger_id,
                 render_shot(shot, font_size_pt=self.font_size_pt),
             )
+        elif preshot:
+            preview = preshot["VISAR/preshotData"]
+            tid = preview.timing["trigger_train_id"]
+            if self.summary is None or tid >= self.summary[0]:
+                self.summary = (
+                    tid,
+                    render_preshot(preview.timing, preview.status, self.font_size_pt),
+                )
+                updated = True
         if self.summary is None and not xrd:
             return None
 

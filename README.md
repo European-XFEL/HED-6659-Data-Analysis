@@ -102,6 +102,37 @@ two VISAR cameras and two VAREX panels. Set the calibration TOML paths,
 train offsets, sample property and DA routes at startup. Relative TOML paths
 start in the context directory. Copy those files too or update their paths.
 
+Each Metro streak camera (`KEPLER1`, `VISAR_1w`, `VISAR_2w`) has separate
+`<camera>/preshot` and `<camera>/shot` images. A
+`MASTER_TIMER_PPU.sequenceStart` updates `VAREX/preshot/*` and starts
+matching the camera preshots, even when no DiPOLE shot follows.
+The shot images, including `VAREX/shot/*`, keep the last DiPOLE exposure
+until the next `MASTER_TIMER_DIPOLE.sequenceStart`. Simultaneous starts
+count as a shot.
+
+Check `info/VISAR` for the master train and each camera's recorded train
+ID and offset. A camera can trigger on the X-ray pulse and label its frame
+with a later train ID. Metro uses each camera's first frame in the next 20
+trains. It also accepts VISAR_2w on the master train when tagged alone.
+When KEPLER1 or VISAR_1w also tags that train, Metro treats those frames
+as the preceding camera cycle.
+An unmatched camera keeps its last preshot image. Set `show_preshots: false`
+and reload to disable the VISAR preshot images and preshot summaries.
+The VAREX preshot views work independently.
+
+VAREX prefers closed-shutter darks for each panel. If none are available
+and the run has only PPU master triggers, offline analysis and DAMNIT use
+up to 30 unique frames from the run, excluding the master starts and every
+train in the downstream PPU bursts. The selected IDs are in
+`varex.dataset.dark_train_id`.
+
+Live Metro uses only earlier frames from the same acquisition for this
+fallback. It displays the corrected preshot panels immediately and reports
+fallback darks in `VAREX/triggerStatus`. Projection, cake and lineout follow
+when integration finishes. A DiPOLE start or announcement disables the
+fallback for the rest of the acquisition. An already displayed preshot
+stays visible and is excluded from fitting a later DiPOLE shot.
+
 Reloading the same context picks up the VAREX train selection code in
 `dipole_views/xrd_stream.py`. Check `VAREX/triggerStatus` for the late
 preshot count since reload. A gap stays pending until the matching train

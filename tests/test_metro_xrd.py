@@ -47,6 +47,8 @@ def test_hed_context_uses_live_instruments_without_a_proposal():
             str(ctx.views[f"{camera}/frame"].args["image"]) == f"karabo#{live}[{key}]"
         )
         assert f"{camera}/breakout" in ctx.views
+        assert f"{camera}/preshot" in ctx.views
+        assert f"{camera}/shot" in ctx.views
     for number in (1, 2):
         path = ctx.views["VAREX/event"].args[f"panel{number}"]
         assert (
@@ -984,3 +986,273 @@ def test_deferred_ham_does_not_replace_missing_frames_or_cross_runs(stages):
     assert "Train 222 had no streak frames" in changed[summary]
     assert "VISAR_2w missing" in changed[summary]
     assert shot not in changed
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_master_preshot_updates_images_without_creating_a_shot(stages, early):
+    summary = "view#info/VISAR"
+    shots = [f"view#{name}/shot" for name in CAMERAS]
+    preshots = [f"view#{name}/preshot" for name in CAMERAS]
+    panels = [PREFIX + f"shot/varex{n}" for n in (1, 2)]
+    pre_panels = [PREFIX + f"preshot/varex{n}" for n in (1, 2)]
+    shot_only = [
+        "view#triggerDipole",
+        "view#VISAR/triggerTrainId",
+        "view#VISAR/shotSummary",
+        "view#VISAR/shockTimes",
+        "view#KEPLER1/triggerTrainId",
+        "view#KEPLER1/trainIdOffset",
+        PREFIX + "shot/trainId",
+        PREFIX + "shockFraction",
+    ]
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=[
+            *shots,
+            *preshots,
+            *panels,
+            *pre_panels,
+            *shot_only,
+            summary,
+            "view#triggerFEL",
+            PREFIX + "preshot/trainId",
+        ],
+    )
+    pixels = np.full((8, 8), 50, dtype=np.uint16)
+
+    def train(tid, master, *cameras, dipole=0):
+        data = event(
+            tid,
+            live=True,
+            run=268,
+            panel1=pixels if tid == master else pixels - 5,
+            panel2=pixels,
+        )
+        data[f"karabo#{MASTER_PPU}"] = master
+        data[f"karabo#{DIPOLE_TRIGGER}"] = dipole
+        for camera in cameras:
+            source, key = VISAR_DEVICES[camera]["detector"]
+            path = f"karabo#{source.replace(':daqOutput', ':output')}[{key}]"
+            data[path] = pixels
+        return send(tid % 2, tid, -1, data)
+
+    assert train(99, 100) == {}
+    order = [100, 101]
+    if early:
+        order.reverse()
+    received = {}
+    for tid in order:
+        cameras = ("VISAR_2w",) if tid == 100 else ("KEPLER1", "VISAR_1w")
+        received.update(train(tid, 100, *cameras))
+    for tid in range(102, 115):
+        received.update(train(tid, 100))
+        if PREFIX + "preshot/trainId" in received:
+            break
+    assert received["view#triggerFEL"] == received[PREFIX + "preshot/trainId"] == 100
+    assert "Preshot · train 100" in received[summary]
+    assert "VAREX preshot" in received[summary]
+    assert "DiPOLE shot" not in received[summary]
+    assert received.keys().isdisjoint(shot_only + shots + panels)
+    for name in preshots:
+        assert received[name].attrs["trigger_train_id"] == 100
+        assert received[name].attrs["recorded_train_id"] == (
+            100 if "2w" in name else 101
+        )
+        assert received[name].attrs["kind"] == "preshot"
+    for name in pre_panels:
+        assert received[name].attrs["kind"] == "preshot"
+    np.testing.assert_array_equal(received[pre_panels[0]], 5)
+
+    # A simultaneous master start is a shot, including its offset frames.
+    out = train(120, 120, "VISAR_2w", dipole=120)
+    assert out["view#triggerDipole"] == 120
+    assert summary not in out
+    out.update(train(121, 120, "KEPLER1", "VISAR_1w", dipole=120))
+    for tid in range(122, 130):
+        out.update(train(tid, 120, dipole=120))
+    assert "DiPOLE shot · train 120" in out[summary]
+    assert out["view#KEPLER1/triggerTrainId"] == 120
+    assert out[PREFIX + "shot/trainId"] == 120
+    assert PREFIX + "preshot/trainId" not in out
+    assert out.keys().isdisjoint(preshots + pre_panels)
+    for name in shots:
+        assert out[name].attrs["trigger_train_id"] == 120
+    for name in panels:
+        assert out[name].attrs["kind"] == "shot"
+
+
+@pytest.mark.parametrize("preview", [True, False])
+def test_master_preshot_accepts_staggered_camera_tags(stages, preview):
+    summary = "view#info/VISAR"
+    preshots = [f"view#{name}/preshot" for name in CAMERAS] if preview else []
+    send = stages(
+        HED_CONTEXT.read_text(),
+        features=("replay",),
+        parameters={
+            "visar_calibration_file": "",
+            "varex_calibration_file": "",
+            "replay_run": 269,
+            "proposal": 9316,
+            "show_preshots": preview,
+        },
+        subscriptions=[
+            summary,
+            PREFIX + "shot/varex1",
+            *preshots,
+            PREFIX + "preshot/varex1",
+            "view#triggerFEL",
+            *(f"view#{name}/shot" for name in CAMERAS),
+        ],
+    )
+    pixels = np.ones((8, 8), dtype=np.uint16)
+
+    sequence = count()
+
+    def train(tid, master, *cameras, fel=0):
+        data = event(tid, panel1=pixels * tid, panel2=pixels)
+        data[f"karabo#{MASTER_PPU}"] = master
+        data[f"karabo#{FEL_TRIGGER}"] = fel
+        for camera in cameras:
+            source, key = VISAR_DEVICES[camera]["detector"]
+            data[f"karabo#{source}[{key}]"] = pixels
+        return send(tid % 2, tid, next(sequence), data)
+
+    # Downstream PPU readback alone cannot select a preshot.
+    assert train(80, 0, "VISAR_2w", fel=80) == {}
+    assert train(81, 0, "KEPLER1", "VISAR_1w", fel=80) == {}
+    assert train(97, 98) == {}
+    out = train(98, 98)
+    assert out["view#triggerFEL"] == 98
+    assert PREFIX + "preshot/varex1" in out
+    assert PREFIX + "shot/varex1" not in out
+    assert out.keys().isdisjoint(f"view#{name}/shot" for name in CAMERAS)
+    assert (summary in out) == preview
+    ham = train(100, 98, "VISAR_2w")
+    pair = train(101, 98, "VISAR_1w", "KEPLER1")
+    if not preview:
+        assert ham == pair == {}
+        return
+    assert set(ham) == {summary, "view#VISAR_2w/preshot"}
+    assert set(pair) == {summary, "view#KEPLER1/preshot", "view#VISAR_1w/preshot"}
+    for name in CAMERAS:
+        offset = 2 if name == "VISAR_2w" else 3
+        image = (ham | pair)[f"view#{name}/preshot"]
+        assert image.attrs["trigger_train_id"] == 98
+        assert image.attrs["recorded_train_id"] == 98 + offset
+        assert image.attrs["train_id_offset"] == offset
+        assert f"{name} {98 + offset} (+{offset})" in pair[summary]
+    assert train(118, 98, *CAMERAS) == {}
+
+
+def test_preshot_tag_window_and_exposure_boundaries(stages):
+    summary = "view#info/VISAR"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=[summary, *(f"view#{name}/preshot" for name in CAMERAS)],
+    )
+
+    def train(tid, master, *cameras, run=247, dipole=0):
+        data = event(tid, live=True, run=run)
+        data[f"karabo#{MASTER_PPU}"] = master
+        data[f"karabo#{DIPOLE_TRIGGER}"] = dipole
+        for camera in cameras:
+            source, key = VISAR_DEVICES[camera]["detector"]
+            path = f"karabo#{source.replace(':daqOutput', ':output')}[{key}]"
+            data[path] = np.full((8, 8), tid, dtype=np.uint16)
+        return send(tid % 2, tid, -1, data)
+
+    def no_camera_update(*args, **kwargs):
+        # The asynchronous VAREX completion may still update info/VISAR.
+        assert train(*args, **kwargs).keys() <= {summary}
+
+    # Offset 0 is valid for HAM. Its next frame at +20 must not replace it.
+    assert "view#VISAR_2w/preshot" in train(100, 100, "VISAR_2w")
+    no_camera_update(120, 100, "VISAR_2w")
+    no_camera_update(121, 100, "KEPLER1")
+    # Even if an empty train has overtaken it, the recorded tag determines eligibility.
+    late = train(119, 100, "VISAR_1w")
+    assert "VISAR_1w 119 (+19)" in late[summary]
+    assert "VISAR_2w 100 (+0)" in late[summary]
+    no_camera_update(119, 100, "VISAR_1w")
+
+    # In run 143 all three cameras tagged T, then HAM tagged T+19
+    # and the other two tagged T+20. Do not mix those two cycles.
+    assert set(train(141, 141, *CAMERAS)) == {summary}
+    assert "VISAR_2w 160 (+19)" in train(160, 141, "VISAR_2w")[summary]
+    pair = train(161, 141, "KEPLER1", "VISAR_1w")
+    assert "KEPLER1 161 (+20)" in pair[summary]
+    assert "VISAR_1w 161 (+20)" in pair[summary]
+
+    # Reversed delivery with both camera tags preceding the master event.
+    no_camera_update(201, 195, "KEPLER1", "VISAR_1w")
+    no_camera_update(200, 195, "VISAR_2w")
+    combined = train(195, 195)
+    assert "VISAR_2w 200 (+5)" in combined[summary]
+    assert "KEPLER1 201 (+6)" in combined[summary]
+    assert "VISAR_1w 201 (+6)" in combined[summary]
+
+    train(220, 220)
+    train(225, 225)
+    no_camera_update(223, 220, "KEPLER1")
+    no_camera_update(230, 225, "VISAR_2w", run=248)
+    train(245, 245, run=248)
+    no_camera_update(250, 245, "VISAR_2w", run=248, dipole=250)
+    no_camera_update(251, 245, "KEPLER1", run=248, dipole=250)
+
+
+def test_live_fallback_preshot_displays_once_before_integration(stages):
+    from dipole_views.xrd_stream import XRDStream
+
+    started, release = Event(), Event()
+    analyze = XRDStream.analyze
+
+    def wait_for_release(self, capture):
+        started.set()
+        assert release.wait(5)
+        return analyze(self, capture)
+
+    pre = PREFIX + "preshot/"
+    send = stages(
+        HED_CONTEXT.read_text(),
+        parameters={"visar_calibration_file": "", "varex_calibration_file": ""},
+        subscriptions=[
+            PREFIX + "darkStatus",
+            PREFIX + "triggerStatus",
+            pre + "trainId",
+            pre + "varex1",
+            pre + "varex2",
+            "view#info/VISAR",
+        ],
+        patch=("dipole_views.xrd_stream.XRDStream.analyze", wait_for_release),
+    )
+
+    def train(tid):
+        pixels = np.full((4, 4), 30 if tid == 102 else 10, dtype=np.uint16)
+        data = event(tid, live=True, run=358, panel1=pixels, panel2=pixels)
+        data[f"karabo#{SHUTTER}"] = True
+        data[f"karabo#{MASTER_PPU}"] = 102
+        data[f"karabo#{DIPOLE_TRIGGER}"] = 80
+        return send(tid % 2, tid, -1, data)
+
+    try:
+        assert "last fallback dark 101" in train(101)[PREFIX + "darkStatus"]
+        out = train(102)
+        assert started.wait(5)
+        assert out[pre + "trainId"] == 102
+        assert "fallback" in out[PREFIX + "triggerStatus"]
+        for n in (1, 2):
+            image = out[pre + f"varex{n}"]
+            np.testing.assert_array_equal(image, 20)
+            assert tuple(image.attrs["dark_train_ids"]) == (101,)
+    finally:
+        release.set()
+
+    deadline = monotonic() + 5
+    for tid in count(103):
+        out = train(tid)
+        assert not any(key.startswith(pre) for key in out)
+        if "VAREX preshot" in out.get("view#info/VISAR", ""):
+            break
+        assert monotonic() < deadline

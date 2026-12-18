@@ -61,6 +61,7 @@ class CapturedExposure:
     sample: str
     panels: dict[str, PanelFrame]
     pairing: PreshotFit
+    fallback_panels: tuple[str, ...]
 
 
 class XRDStream:
@@ -91,11 +92,20 @@ class XRDStream:
 
     def _start_run(self, run_number):
         self.run_number = run_number
+        self._first_train = self.last_train_id
+        self.fallback_darks = {}
+        self._dipole_announced = False
         self.pairing = PreshotFit()
         self._shots = set()
         self._preshots = set()
         self._late_preshot = None
         self._ppu_sequences = {}
+
+    def _check_dipole(self, start):
+        # A master readback often still names the previous run's shot.
+        if start and self._first_train is not None and start >= self._first_train:
+            self._dipole_announced = True
+            self.fallback_darks.clear()
 
     @property
     def waiting_for_preshot(self):
@@ -123,6 +133,10 @@ class XRDStream:
         frames = {"VAREX1": panel1, "VAREX2": panel2}
         previous = self.last_train_id
         if previous is not None and tid <= previous:
+            if run_number == self.run_number and (
+                proposal is None or proposal == self.proposal
+            ):
+                self._check_dipole(dipole_start)
             if (
                 self._late_preshot is None
                 or tid != self._late_preshot[0]
@@ -133,9 +147,9 @@ class XRDStream:
                 or new_acquisition
             ):
                 return None
-            _, darks = self._late_preshot
+            _, darks, fallback = self._late_preshot
             self._late_preshot = None
-            return self._exposure(tid, "preshot", sample, frames, darks)
+            return self._exposure(tid, "preshot", sample, frames, darks, fallback)
         if proposal and proposal != self.proposal:
             if self.proposal:
                 self.reset()
@@ -148,6 +162,7 @@ class XRDStream:
                 previous = None
 
         # Include announcements first seen on the train that crosses a gap.
+        self._check_dipole(dipole_start)
         if dipole_start is not None:
             self._shots.add(int(dipole_start))
         if fel_start is not None:
@@ -160,14 +175,18 @@ class XRDStream:
                 default=None,
             )
             if missed is not None:
-                self._late_preshot = (missed, deepcopy(self.darks))
+                self._late_preshot = (
+                    missed,
+                    deepcopy(self.darks),
+                    deepcopy(self.fallback_darks),
+                )
         for pending in (self._shots, self._preshots):
             pending.difference_update([t for t in pending if t < tid])
 
         if ppu_start is not None:
             start = int(ppu_start)
             # A known PPU trigger still excludes its start if the count is absent.
-            end = start + int(ppu_count if ppu_count is not None else 1) - 1
+            end = start + max(1, int(ppu_count or 1)) - 1
             if end >= tid:
                 self._ppu_sequences[start] = max(
                     end, self._ppu_sequences.get(start, end)
@@ -182,19 +201,49 @@ class XRDStream:
             kind = "preshot"
         else:
             ppu_exposed = any(start <= tid for start in self._ppu_sequences)
-            if shutter_open is not None and not shutter_open and not ppu_exposed:
-                for name, frame in frames.items():
+            if ppu_exposed or shutter_open is None:
+                return None
+            for name, frame in frames.items():
+                if not shutter_open:
                     self.darks[name].add(tid, frame, self.dark_alpha)
+                    if self.darks[name].ids:
+                        self.fallback_darks.pop(name, None)
+                elif (
+                    run_number
+                    and not self._dipole_announced
+                    and not self.darks[name].ids
+                    and ppu_start is not None
+                    and ppu_count is not None
+                    and fel_start is not None
+                    and dipole_start is not None
+                ):
+                    dark = self.fallback_darks.setdefault(name, _PanelDark())
+                    dark.add(tid, frame, self.dark_alpha)
             return None
 
         # Never insert a late preshot after a newer exposure was queued.
         self._late_preshot = None
         if run_number is None:
             return None
-        return self._exposure(tid, kind, sample, frames, self.darks)
+        return self._exposure(
+            tid, kind, sample, frames, self.darks, self.fallback_darks
+        )
 
-    def _exposure(self, tid, kind, sample, frames, darks):
-        panels = {name: darks[name].correct(frame) for name, frame in frames.items()}
+    def _exposure(self, tid, kind, sample, frames, darks, fallback):
+        used = []
+        panels = {}
+        for name, frame in frames.items():
+            dark = darks[name]
+            if (
+                kind == "preshot"
+                and not self._dipole_announced
+                and not dark.ids
+                and name in fallback
+                and fallback[name].ids
+            ):
+                dark = fallback[name]
+                used.append(name)
+            panels[name] = dark.correct(frame)
         return CapturedExposure(
             self.proposal,
             self.run_number,
@@ -203,6 +252,7 @@ class XRDStream:
             sample,
             panels,
             self.pairing,
+            tuple(used),
         )
 
     def analyze(self, exposure):
@@ -224,5 +274,8 @@ class XRDStream:
             result = self.geometry.analyze_panels(**measurement)
         else:
             result = XRDResult(**measurement, poni=None)
+        # A later DiPOLE shot must never be fitted against an open-shutter dark.
+        if exposure.fallback_panels:
+            return result, None
         fit = exposure.pairing.update(exposure.train_id, exposure.kind, result.lineout)
         return result, fit

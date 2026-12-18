@@ -228,3 +228,61 @@ def test_late_preshot_expires_at_next_exposure_or_new_acquisition(train):
     train(108, fel_start=109, dipole_start=109)
     train(110)
     assert train(109, fel_start=109) is None
+
+
+def test_open_shutter_fallback_excludes_bursts_and_never_pairs_with_a_shot(train):
+    # The previous run's master readback persists. Only 100 and 104 are dark.
+    train(100, shutter_open=True, dipole_start=80, ppu_start=101, ppu_count=3)
+    for tid in (101, 102, 103):
+        train(tid, shutter_open=True, first=999)
+    train(104, shutter_open=True, first=24)
+    train(105, shutter_open=True, first=999, ppu_start=None)
+    pre, _ = train(106, shutter_open=True, fel_start=106, first=50)
+    assert pre.panels["VAREX1"].dark_train_ids == (100, 104)
+    np.testing.assert_array_equal(pre.panels["VAREX1"].image, 28)
+    assert pre.lineout is not None
+
+    train(107, shutter_open=True, dipole_start=110)
+    train(109, first=10, second=20)
+    shot, fit = train(110, shutter_open=True)
+    assert shot.kind == "shot"
+    assert shot.panels["VAREX1"].dark_train_ids == (109,)
+    assert shot.lineout is not None
+    assert fit is None
+
+
+def test_dipole_announcement_disables_fallback_for_the_acquisition(train):
+    train(100, shutter_open=True)
+    train(101, shutter_open=True, dipole_start=110)
+    blocked, _ = train(102, shutter_open=True, fel_start=102)
+    assert blocked.panels["VAREX1"].status == "missing_dark"
+
+
+def test_fallback_is_panel_local_and_cannot_reach_shots_or_other_acquisitions(train):
+    train(10, first=3, second=None)
+    train(11, shutter_open=True)
+    pre = train(12, shutter_open=True, fel_start=12, capture_only=True)
+    assert pre.fallback_panels == ("VAREX2",)
+    assert pre.panels["VAREX1"].dark_train_ids == (10,)
+    assert pre.panels["VAREX2"].dark_train_ids == (11,)
+    shot, _ = train(13, shutter_open=True, dipole_start=13)
+    assert shot.panels["VAREX2"].status == "missing_dark"
+    train(14, shutter_open=True)
+    later, _ = train(15, shutter_open=True, fel_start=15)
+    assert later.panels["VAREX2"].status == "missing_dark"
+
+    train(16, run=2, shutter_open=True)
+    reset, _ = train(17, run=2, shutter_open=True, new_acquisition=True, fel_start=17)
+    assert reset.panels["VAREX1"].dark_train_ids == (10,)
+    assert reset.panels["VAREX2"].status == "missing_dark"
+    train(18, run=2, shutter_open=True)
+    changed, _ = train(19, run=3, shutter_open=True, fel_start=19)
+    assert changed.panels["VAREX2"].status == "missing_dark"
+
+
+@pytest.mark.parametrize("announced", [False, True])
+def test_late_fallback_preshot_uses_only_preceding_frames(train, announced):
+    train(100, shutter_open=True, fel_start=101)
+    train(102, shutter_open=True, first=200, dipole_start=105 if announced else 0)
+    pre, _ = train(101, shutter_open=True, fel_start=101)
+    assert pre.panels["VAREX1"].dark_train_ids == (() if announced else (100,))

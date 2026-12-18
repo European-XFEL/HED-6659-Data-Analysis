@@ -45,6 +45,26 @@ def test_dark_uses_only_recorded_unexposed_frames(panel_run):
         assert reader.frame(tid) is None
 
 
+def test_preshot_only_falls_back_to_unexposed_frames(panel_run, monkeypatch):
+    monkeypatch.setattr(panel, "dipole_trigger", lambda run: [])
+    monkeypatch.setattr(panel, "dipole_ppu_open", lambda run: DataArray(run.train_ids))
+    monkeypatch.setattr(panel, "ppu_trigger", lambda run: [101, 104, 105])
+    # 102 and 107 are master starts, 103 is ambiguous. 104–105 are a PPU burst.
+    reader = panel.VAREX(panel_run, "VAREX1")
+    assert reader.dark_train_ids == (106, 108)
+    np.testing.assert_array_equal(reader.frame(102), np.full((2, 3), -5.0))
+
+    # Even one closed-shutter dark takes precedence.
+    monkeypatch.setattr(panel, "dipole_ppu_open", lambda run: DataArray([106]))
+    assert panel.VAREX(panel_run, "VAREX1").dark_train_ids == (108,)
+
+
+def test_dipole_anywhere_in_run_requires_closed_shutter_darks(panel_run, monkeypatch):
+    monkeypatch.setattr(panel, "dipole_ppu_open", lambda run: DataArray(run.train_ids))
+    reader = panel.VAREX(panel_run, "VAREX1")
+    assert reader.status(102) == reader.status(107) == "missing_dark"
+
+
 def test_panel_unavailable_without_a_source_or_measured_dark(panel_run, monkeypatch):
     monkeypatch.setattr(panel, "ppu_trigger", lambda run: run.train_ids)
     for name, status in [("VAREX1", "missing_dark"), ("VAREX2", "missing_source")]:
